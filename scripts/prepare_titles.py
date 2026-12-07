@@ -8,17 +8,18 @@ conversation-tidy 批量预生成标题候选。
 本脚本不写数据库。所有标题写入必须由调用方走官方重命名接口。
 
 用法：
-  python scripts/prepare_titles.py            # 人读格式
-  python scripts/prepare_titles.py --json     # 机器可读（stdout 纯 JSON，诊断走 stderr）
-  python scripts/prepare_titles.py --doctor   # 运行前健康检查，不改任何东西
-  python scripts/prepare_titles.py --limit 10 # 只处理前 10 条
-  python scripts/prepare_titles.py --ar-days 0  # 不标 AR（0 表示关闭归档前缀）
+  python scripts/prepare_titles.py --init-config   # 生成 config.json 模板
+  python scripts/prepare_titles.py --doctor        # 运行前健康检查，不改任何东西
+  python scripts/prepare_titles.py --limit 10      # 只处理前 10 条（覆盖 config）
+  python scripts/prepare_titles.py                 # 按 config.json 运行
+  python scripts/prepare_titles.py --json          # 机器可读（stdout 纯 JSON，诊断走 stderr）
 
+配置优先级：命令行参数 > config.json > 内置默认值。
 注意：Windows 下用 `python` 而非 `python3`。
 """
 import sqlite3, json, glob, os, re, sys, argparse, datetime
 
-# Windows GBK 控制台保护：先尝试切 UTF-8，失败则降级为 ASCII 输出（见下方符号替换）
+# Windows GBK 控制台保护
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
         try:
@@ -32,9 +33,19 @@ DB_PATH = os.path.join(WB_HOME, "workbuddy.db")
 DB = "file:" + DB_PATH + "?mode=ro"
 PROJECTS = os.path.join(WB_HOME, "projects")
 SKILL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIG_PATH = os.path.join(SKILL_ROOT, "config.json")
+
+# 内置默认配置（config.json 缺字段时回落到这里）
+DEFAULT_CONFIG = {
+    "first_run": True,
+    "ar_days": 21,
+    "backup": True,
+    "backup_keep": 10,
+    "limit": 0,
+    "keywords": {"工作": [], "个人": [], "学习": [], "研究": []},
+}
 
 # 类别关键词：只放领域/强特征词，不放"安装/测试/审查"这类泛动词。
-# 泛动词会让工作类会话被误判成研究类，且不带 doubt 标记，连复核机会都没有。
 WORK_KW = ["问询函", "尽调", "诉讼", "定增", "募集说明书", "并购", "重组", "控股权", "摘牌", "退市",
            "IPO", "资本运作", "投资者关系", "招股书", "财报", "年报", "估值", "路演", "董秘",
            "投融资", "标的", "备忘录", "内核", "申报", "底稿", "承销", "保荐", "发行人", "上市公司"]
@@ -45,32 +56,60 @@ PERSONAL_KW = ["保险", "面试", "求职", "简历", "生活", "工资", "健�
                "健身", "娱乐", "体检", "房贷"]
 STUDY_KW = ["学习", "笔记", "课程", "框架", "资料目录", "教程", "知识", "科普", "读书"]
 
-FALLBACK_CATEGORY = "待定"  # 判不了时的出口，绝不默认塞进"研究"
-
+FALLBACK_CATEGORY = "待定"
 IDEMPOTENT_RE = re.compile(r"^(AR｜)?\d{6}｜")
 
 
+def load_config():
+    """读 config.json，缺失或损坏时回落到内置默认值，绝不因配置崩掉。"""
+    cfg = {k: (dict(v) if isinstance(v, dict) else v) for k, v in DEFAULT_CONFIG.items()}
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                for k in DEFAULT_CONFIG:
+                    if k in data:
+                        cfg[k] = data[k]
+                kw = data.get("keywords")
+                if isinstance(kw, dict):
+                    for k in DEFAULT_CONFIG["keywords"]:
+                        if isinstance(kw.get(k), list):
+                            cfg["keywords"][k] = [str(x) for x in kw[k]]
+        except Exception as e:
+            print(f"[WARN] config.json 解析失败，改用内置默认值：{e}", file=sys.stderr)
+    # 向后兼容：旧版独立 keywords.json（若存在则并入）
+    legacy = os.path.join(SKILL_ROOT, "keywords.json")
+    if os.path.exists(legacy):
+        try:
+            with open(legacy, encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                for k, v in d.items():
+                    if k in cfg["keywords"] and isinstance(v, list):
+                        cfg["keywords"][k] = [str(x) for x in v] + cfg["keywords"][k]
+        except Exception:
+            pass
+    return cfg
+
+
+def write_default_config():
+    """生成 config.json（若不存在）。已存在则提示不覆盖。"""
+    if os.path.exists(CONFIG_PATH):
+        print(f"config.json 已存在：{CONFIG_PATH}（未覆盖）")
+        return
+    cfg = {k: (dict(v) if isinstance(v, dict) else v) for k, v in DEFAULT_CONFIG.items()}
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    print(f"已生成配置模板：{CONFIG_PATH}")
+    print("可直接编辑该文件调整参数；首次运行前请先跑 --doctor 和 --limit 10。")
+
+
 def ar_sql(days):
-    """生成 21 天（或自定义天数）判定表达式。days<=0 表示永不标记。"""
     if days <= 0:
         return "0"
     return (f"CASE WHEN julianday('now') - julianday(last_activity_at/1000, 'unixepoch') > {int(days)} "
             f"THEN 1 ELSE 0 END")
-
-
-def load_custom_keywords():
-    """读取 skill 根目录可选的 keywords.json，合并用户自定义项目名。
-    格式：{"工作": ["项目A"], "个人": [], "学习": [], "研究": []}
-    文件不存在时静默跳过，不影响默认词表。"""
-    path = os.path.join(SKILL_ROOT, "keywords.json")
-    if not os.path.exists(path):
-        return {}
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        return {k: [str(x) for x in v] for k, v in data.items() if isinstance(v, list)}
-    except Exception:
-        return {}
 
 
 def classify(text, title, extra=None):
@@ -94,7 +133,6 @@ def classify(text, title, extra=None):
 
 
 def find_jsonl(sid):
-    """定位会话 jsonl。先按完整 ID 匹配，再退到前 8 位，兼容不同命名习惯。"""
     pats = [sid + "*.jsonl"]
     if len(sid) > 8:
         pats.append(sid[:8] + "*.jsonl")
@@ -178,16 +216,13 @@ def fetch_rows(con, ar_days):
     return con.execute(q).fetchall()
 
 
-def build(con, ar_days, limit=None):
-    """返回 (条目列表, 统计)。条目字段对 pending 与 skip 保持一致。"""
+def build(con, ar_days, pos_kw, limit=None):
     rows = fetch_rows(con, ar_days)
-    extra_kw = load_custom_keywords()
     out, stat = [], {"total_rows": len(rows), "skip_cloud": 0, "idempotent": 0,
                      "missing_jsonl": 0, "empty_head": 0, "empty_tail": 0}
     pending = 0
     for rid, title, custom, ymd, over, transport in rows:
-        nm = custom or title or ""
-        if IDEMPOTENT_RE.match(nm):
+        if IDEMPOTENT_RE.match(custom or title or ""):
             stat["idempotent"] += 1
             continue
         if transport == "cloud":
@@ -196,7 +231,7 @@ def build(con, ar_days, limit=None):
                         "category": None, "doubt": False,
                         "old_title": title, "new_title": None, "head": "", "tail": ""})
             continue
-        if limit is not None and pending >= limit:
+        if limit and pending >= limit:
             continue
         pending += 1
         head, tail, found = read_head_tail(rid)
@@ -206,7 +241,7 @@ def build(con, ar_days, limit=None):
             stat["empty_head"] += 1
         if not tail:
             stat["empty_tail"] += 1
-        cat, doubt = classify(head + " " + title, title, extra_kw)
+        cat, doubt = classify(head + " " + title, title, pos_kw)
         prefix = "AR｜" if over else ""
         out.append({"id": rid, "status": "pending", "ymd": ymd, "ar": bool(over),
                     "category": cat, "doubt": doubt, "old_title": title,
@@ -215,8 +250,23 @@ def build(con, ar_days, limit=None):
     return out, stat
 
 
-def write_backup(out, total_rows, ar_days, out_dir=None):
-    """写入前导出旧标题快照。这是留痕，不是自动回滚。"""
+def prune_backups(keep):
+    """只保留最近 keep 份快照；keep<=0 表示不清理。"""
+    if not keep or keep <= 0:
+        return 0
+    d = os.path.join(SKILL_ROOT, "backups")
+    files = sorted(glob.glob(os.path.join(d, "backup-*.json")))
+    removed = 0
+    for f in files[:-keep]:
+        try:
+            os.remove(f)
+            removed += 1
+        except Exception:
+            pass
+    return removed
+
+
+def write_backup(out, total_rows, ar_days, keep, out_dir=None):
     pend = [r for r in out if r["status"] == "pending"]
     if not pend:
         return None
@@ -235,15 +285,20 @@ def write_backup(out, total_rows, ar_days, out_dir=None):
     }
     with open(path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=1)
+    if out_dir is None:
+        prune_backups(keep)
     return path
 
 
-def doctor(con, ar_days):
-    """运行前健康检查：只读，不产生任何修改。"""
+def doctor(con, ar_days, pos_kw, cfg):
     rows = fetch_rows(con, ar_days)
-    extra_kw = load_custom_keywords()
     n = len(rows)
     print(f"数据库：{DB_PATH}")
+    print(f"配置文件：{CONFIG_PATH if os.path.exists(CONFIG_PATH) else '（未创建，使用内置默认值）'}")
+    if cfg.get("first_run"):
+        print("[FIRST_RUN] 首次运行：参数确认后写入 config.json 并置 first_run=false。")
+    print(f"生效参数：ar_days={ar_days} backup={cfg['backup']} "
+          f"backup_keep={cfg['backup_keep']} limit={cfg['limit']}")
     print(f"sessions 关键字段：完整 [OK]")
     print(f"未删除未归档会话：{n} 条")
     if n == 0:
@@ -252,16 +307,16 @@ def doctor(con, ar_days):
     cloud = sum(1 for r in rows if r[5] == "cloud")
     idem = sum(1 for r in rows if IDEMPOTENT_RE.match(r[2] or r[1] or ""))
     over = sum(1 for r in rows if r[4])
-    pending = [(r[0], r[1], r[2]) for r in rows
+    pending = [(r[0], r[1]) for r in rows
                if not IDEMPOTENT_RE.match(r[2] or r[1] or "") and r[5] != "cloud"]
     hit = empty_h = empty_t = 0
     cats = {}
-    for rid, title, custom in pending:
+    for rid, title in pending:
         head, tail, found = read_head_tail(rid)
         hit += found
         empty_h += (not head)
         empty_t += (not tail)
-        cat, _ = classify(head + " " + title, title, extra_kw)
+        cat, _ = classify(head + " " + title, title, pos_kw)
         cats[cat] = cats.get(cat, 0) + 1
     p = len(pending)
     print(f"幂等跳过（已符合格式）：{idem} 条")
@@ -280,37 +335,58 @@ def doctor(con, ar_days):
     print("建议：")
     if hit / p < 0.8:
         print("  [WARN] jsonl 命中率偏低，分类可能退化成仅凭标题判断；"
-              "可先确认会话记录目录结构（WORKBUDDY_HOME/projects）。")
+              "可确认会话记录目录结构（WORKBUDDY_HOME/projects）。")
     if ar_days > 0 and over / n > 0.5:
-        print(f"  [WARN] AR 占比 {over/n*100:.0f}%，前缀区分度下降；"
-              f"如确属长期历史库，可用 --ar-days 60 放宽。")
+        print(f"  [WARN] AR 占比 {over/n*100:.0f}%，前缀区分度下降；如确属长期历史库，可调高 ar_days。")
     if cats.get(FALLBACK_CATEGORY, 0) / p > 0.3:
-        print(f"  [WARN] '{FALLBACK_CATEGORY}' 类占比偏高，建议在 keywords.json 补充你的项目名/公司名。")
-    print("  首次使用建议加 --limit 10 先看效果，确认后再全量。")
+        print(f"  [WARN] '{FALLBACK_CATEGORY}' 类占比偏高，建议在 config.json 的 keywords 补充项目名/公司名。")
+    print("  首次使用建议 --limit 10 先看效果，确认后再全量。")
 
 
 def main():
     ap = argparse.ArgumentParser(description="conversation-tidy 批量预生成会话标题候选")
+    ap.add_argument("--init-config", action="store_true", help="生成 config.json 模板后退出")
     ap.add_argument("--json", action="store_true", help="输出 JSON（stdout 纯 JSON，诊断进 stderr）")
     ap.add_argument("--doctor", action="store_true", help="只做健康检查，不产出改名清单")
-    ap.add_argument("--limit", type=int, default=None, help="只处理前 N 条待改名会话")
-    ap.add_argument("--ar-days", type=int, default=21,
-                    help="超过多少天标记 AR｜前缀（默认 21，0 表示不标记）")
-    ap.add_argument("--backup", dest="backup", action="store_true", default=True,
-                    help="写入前导出旧标题快照（默认开启）")
-    ap.add_argument("--no-backup", dest="backup", action="store_false", help="不生成快照")
+    ap.add_argument("--limit", type=int, default=None, help="只处理前 N 条（覆盖 config）")
+    ap.add_argument("--ar-days", type=int, default=None, help="超期天数阈值（覆盖 config；0=不标记）")
+    ap.add_argument("--backup", dest="backup", action="store_true", default=None, help="强制开启快照")
+    ap.add_argument("--no-backup", dest="backup", action="store_false", help="强制关闭快照")
     ap.add_argument("--backup-dir", default=None, help="快照输出目录（默认 Skill 根目录 backups/）")
     args = ap.parse_args()
 
-    con = connect()
-    if args.doctor:
-        doctor(con, args.ar_days)
+    if args.init_config:
+        write_default_config()
         return
 
-    out, stat = build(con, args.ar_days, args.limit)
+    cfg = load_config()
+    # 优先级：命令行 > config > 默认
+    ar_days = args.ar_days if args.ar_days is not None else int(cfg["ar_days"])
+    backup = args.backup if args.backup is not None else bool(cfg["backup"])
+    keep = int(cfg["backup_keep"])
+    limit = args.limit if args.limit is not None else int(cfg["limit"])
 
-    if args.backup:
-        path = write_backup(out, stat["total_rows"], args.ar_days, args.backup_dir)
+    # 首次运行引导标记：不阻塞、不提问，由 Agent 读 SKILL.md 后与用户确认
+    if cfg.get("first_run"):
+        print("[FIRST_RUN] 检测到首次运行。当前使用默认值："
+              f"ar_days={ar_days}, backup={backup}, backup_keep={keep}, limit={limit}。", file=sys.stderr)
+        print("[FIRST_RUN] 建议先 --doctor 体检、--limit 10 试跑；"
+              "参数确认后可写入 config.json 并把 first_run 改为 false。", file=sys.stderr)
+
+    if not args.json:
+        print(f"[配置] ar_days={ar_days} backup={backup} backup_keep={keep} "
+              f"limit={limit or '不限'} source="
+              f"{'config.json' if os.path.exists(CONFIG_PATH) else '默认'}", file=sys.stderr)
+
+    con = connect()
+    if args.doctor:
+        doctor(con, ar_days, cfg["keywords"], cfg)
+        return
+
+    out, stat = build(con, ar_days, cfg["keywords"], limit)
+
+    if backup:
+        path = write_backup(out, stat["total_rows"], ar_days, keep, args.backup_dir)
         if path:
             print(f"已生成旧标题快照：{path}", file=sys.stderr)
 

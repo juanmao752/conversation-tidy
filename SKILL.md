@@ -1,7 +1,7 @@
 ---
 name: conversation-tidy
-version: 1.3.0
-description: 批量重命名 WorkBuddy 侧边栏会话标题，按「YYMMDD｜事项类别｜主要内容」格式统一，超期会话加「AR｜」前缀标记归档。适用于用户说「整理会话标题」「批量重命名会话」「会话改名」「会话归档标记」「tidy conversations」等需求。只读数据库取清单，写入必须走官方重命名接口，不直接改数据库。带运行前健康检查（--doctor）、首次限量（--limit）、写入前旧标题快照（--backup）与幂等保护。
+version: 1.4.0
+description: 批量重命名 WorkBuddy 侧边栏会话标题，按「YYMMDD｜事项类别｜主要内容」格式统一，超期会话加「AR｜」前缀标记归档。适用于用户说「整理会话标题」「批量重命名会话」「会话改名」「会话归档标记」「tidy conversations」等需求。只读数据库取清单，写入必须走官方重命名接口，不直接改数据库。带 config.json 集中配置（归档阈值/快照开关/自定义词表）、首次运行引导、运行前健康检查（--doctor）、限量试跑（--limit）与幂等保护。
 agent_created: true
 ---
 
@@ -13,7 +13,7 @@ agent_created: true
 >
 > **核心约束**：读数据库只读（`mode=ro`），写标题只走官方接口。**严禁**用 `UPDATE` 直接改 `workbuddy.db`——应用有内存缓存和 WAL，直接写可能被覆盖或导致同步冲突。
 >
-> **快照留痕**：写入前自动导出旧标题快照（`backups/backup-*.json`）。这只用于事后追溯，**不提供自动回滚**——技能不实现"一键撤回"。
+> **快照留痕**：写入前自动导出旧标题快照（`backups/backup-*.json`），体积很小（100 条约 24 KB），可通过 `config.json` 的 `backup: false` 关闭，或 `backup_keep` 限制保留份数。这只用于事后追溯，**不提供自动回滚**。
 
 ---
 
@@ -87,18 +87,15 @@ ORDER BY last_activity_at DESC;
 **词表维护两种方式**：
 
 1. **加类别**：改本文件词表段落 + `scripts/prepare_titles.py` 的对应 `*_KW` 常量。
-2. **加自己的项目名/公司名**（推荐，无需改代码）：在 Skill 根目录建 `keywords.json`（可参考 `keywords.example.json`），格式：
+2. **加自己的项目名/公司名**（推荐，无需改代码）：写入 `config.json` 的 `keywords` 字段（可参考 `config.example.json`）：
 
 ```json
 {
-  "工作": ["你的项目A", "你的公司B"],
-  "个人": [],
-  "学习": [],
-  "研究": []
+  "keywords": { "工作": ["你的项目A", "你的公司B"], "个人": [], "学习": [], "研究": [] }
 }
 ```
 
-脚本启动时自动读取并合并，优先于内置通用词。文件不存在则只用内置词表，不影响运行。
+脚本启动时自动读取并合并，优先于内置通用词。未配置则只用内置词表，不影响运行。（旧版独立 `keywords.json` 仍兼容，会并入。）
 
 ### 主要内容与类别的取证规则（首尾结合，禁止读全文）
 
@@ -124,26 +121,65 @@ JSONL 解析要点：消息行为 `{"type":"message","role":"user|assistant","co
 
 ---
 
-## 四、首次运行（同事拿到手先看这节）
+## 四、配置与首次运行
 
-**先诊断，再预览，最后才写入。** 不要一上手就跑全量。
+### 配置文件 config.json
+
+放在 Skill 根目录。仓库只提供 `config.example.json` 模板，**实际 `config.json` 不入库**（含个人偏好）。
+
+```json
+{
+  "first_run": true,
+  "ar_days": 21,
+  "backup": true,
+  "backup_keep": 10,
+  "limit": 0,
+  "keywords": { "工作": [], "个人": [], "学习": [], "研究": [] }
+}
+```
+
+| 字段 | 含义 | 默认 |
+| :--- | :--- | :--- |
+| `first_run` | 首次运行标记，引导完成后改 `false` | `true` |
+| `ar_days` | 超过多少天标 `AR｜`；`0` 表示不标 | 21 |
+| `backup` | 是否生成旧标题快照 | `true` |
+| `backup_keep` | 保留最近几份快照；`0` 表示全留 | 10 |
+| `limit` | 默认处理条数；`0` 表示不限 | 0 |
+| `keywords` | 自定义项目名/公司名 | 空 |
+
+**优先级**：命令行参数 > `config.json` > 内置默认值。命令行适合临时覆盖（`--limit 5` 只跑一次），`config.json` 适合长期固化。
+
+**容错**：`config.json` 缺失或 JSON 损坏时，自动回落内置默认值并在 stderr 告警，不会中断运行。所有字段均可省略。
+
+### 首次运行引导（Agent 必读）
+
+脚本检测到 `first_run: true` 时，会在 stderr 输出 `[FIRST_RUN]` 标记。**Agent 看到该标记后，先引导用户配置，不要直接全量写入。**
+
+流程：
+
+1. **一次问完三个问题**（不要逐条追问）：
+   - 归档阈值：超过多少天算不活跃？（默认 21；历史跨度大建议 60；填 0 表示不标 `AR｜`）
+   - 是否保留改名前的旧标题快照？（默认保留；体积极小，100 条约 24 KB）
+   - 有没有常用项目名/公司名要加入识别词表？
+2. **按回答写 `config.json`，把 `first_run` 改为 `false`**（可先跑 `--init-config` 生成模板再改）。
+3. **跑 `--doctor`** 把体检结果给用户看。
+4. **用 `--limit 10` 试跑**，用户确认分类合理后再全量。
+
+之后再运行：脚本直接读 `config.json`，**不再打扰用户**。只有用户明确要改参数时才动它。
+
+### 三档运行节奏
 
 ```bash
-# 第 1 步：健康检查，只读，不改任何东西
-python scripts/prepare_titles.py --doctor
-
-# 第 2 步：只处理 10 条，看效果
-python scripts/prepare_titles.py --limit 10
-
-# 第 3 步：确认分类合理后，再全量
-python scripts/prepare_titles.py
+python scripts/prepare_titles.py --doctor     # 第 1 步：体检，只读
+python scripts/prepare_titles.py --limit 10   # 第 2 步：试跑 10 条
+python scripts/prepare_titles.py              # 第 3 步：按 config 全量
 ```
 
 **三个必读提醒**：
 
-1. **Windows 用 `python`，不是 `python3`**。下文示例写 `python3` 是为 Unix 习惯，Windows 用户替换即可。
-2. **临时文件别写 `/tmp`**。Windows 下 Git Bash 的 `/tmp` 不落盘，会白跑。本 Skill 的快照默认写 Skill 根目录 `backups/`，不要改到 `/tmp`。
-3. **写入不可逆**。改名会同时覆盖自动标题和自定义标题，预览确认后再执行。快照只用于事后追溯，不会自动回滚。
+1. **Windows 用 `python`，不是 `python3`**。文中示例写 `python3` 是 Unix 习惯，Windows 替换即可。
+2. **临时文件别写 `/tmp`**。Windows 下 Git Bash 的 `/tmp` 不落盘，会白跑。快照默认写 Skill 根目录 `backups/`。
+3. **写入不可逆**。改名同时覆盖自动标题和自定义标题，预览确认后再执行。快照只用于事后追溯，不会自动回滚。
 
 ---
 
@@ -241,8 +277,10 @@ python3 scripts/prepare_titles.py --json   # 在 Skill 根目录执行
 | :--- | :--- |
 | 前置条件 | WorkBuddy 已安装并运行过至少一次；内置 `workbuddy_app_set_conversation_title` 工具可用 |
 | 数据目录 | 默认 `~/.workbuddy`；自定义过位置则设 `WORKBUDDY_HOME` 环境变量 |
-| 首次使用 | 先 `--doctor` 体检，再 `--limit 10` 试跑，确认后全量（见第四节） |
-| 自定义项目名 | 建 `keywords.json`（格式见第三节），无需改代码 |
+| 首次使用 | 首次运行会提示 `[FIRST_RUN]`，按第四节引导配置 `config.json`；先 `--doctor` 体检，再 `--limit 10` 试跑 |
+| 参数调整 | 改 `config.json`（阈值、快照开关、保留份数、默认条数），或命令行临时覆盖 |
+| 自定义项目名 | 写入 `config.json` 的 `keywords` 字段，无需改代码 |
+| 配置文件 | 仓库只带 `config.example.json`；`config.json` 含个人偏好，已被 `.gitignore` 排除 |
 | 标题不可恢复 | 改名同时覆盖自动标题与自定义标题；有 `backups/` 快照可追溯，但无自动回滚 |
 | 已知不支持 | cloud / Genie app / cloud assistant 类型会话，脚本自动跳过 |
 | 依赖 | 仅 Python 3.9+ 标准库，无需 pip 安装 |
@@ -256,4 +294,5 @@ python3 scripts/prepare_titles.py --json   # 在 Skill 根目录执行
 - 2026-12-07 v1.0.2：取证规则改为首尾结合，禁止读全文；实测证明单看首尾各有盲区。
 - 2026-12-07 v1.1.0：三段式加速——脚本预生成候选、LLM 只审争议、同轮并发写入。
 - 2026-12-07 v1.2.0（分发版）：路径改 `~` 展开 + `WORKBUDDY_HOME`；词表去个人实名；新增 `keywords.json`；补路径基准声明与使用须知。
+- 2026-12-07 v1.4.0（配置层）：新增 `config.json` 集中配置（`first_run/ar_days/backup/backup_keep/limit/keywords`），优先级为 命令行 > config > 默认；新增 `--init-config` 与首次运行引导（脚本打 `[FIRST_RUN]` 标记、Agent 一次问完三个问题后写入并置 false）；快照按 `backup_keep` 自动清理、文件名精确到秒；配置损坏自动回落默认值并告警；`config.json` 不入库，仓库只带 `config.example.json`。
 - 2026-12-07 v1.3.0（同事反馈修订）：① `--json` 的 skip 条目补齐 `status/category/doubt/old_title/new_title/head/tail` 全字段；② jsonl 匹配改为完整 ID 优先 + 前 8 位兜底，并计入未命中统计；③ 末段取证由代码实现补齐为 3 条（此前文档写 3 条、代码只取 1 条）；④ 词表移除泛动词，兜底改"待定"并强制 `doubt=true`；⑤ 新增 `--doctor` 体检、`--limit N` 限量、`--backup` 旧标题快照、`--ar-days` 可调阈值；⑥ 补"首次运行"章节（Windows `python`、勿写 `/tmp`、先预览后写入）；⑦ 删除分发版中的个人库规模数字。
