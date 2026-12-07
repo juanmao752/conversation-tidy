@@ -256,6 +256,7 @@ def main():
             pt.DB_PATH = old
         run_boundary_regressions(root)
         run_release_regressions(root)
+        run_custom_category_regressions(root)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -561,6 +562,81 @@ def run_release_regressions(root):
           and "JSONL 命名：完整 UUID 1｜前 8 位短名 0｜其他 1" in result.stdout
           and "[WARN] 短名文件不会被采用" not in result.stdout,
           "旧版没有无短名时的分布行")
+
+
+def run_custom_category_regressions(root):
+    home = Path(root, ".workbuddy")
+    config = Path(root, "skill", "config.json")
+    batch = Path(root, "category-preview.json")
+    decisions = Path(root, "category-decisions.json")
+    pending = "empty-title-0008"
+    old = "ok-refresh-0002"
+    custom = {"name": "写作", "description": "面向发布的内容创作"}
+    name = custom["name"]
+    evidence = home / "projects" / "ws1" / (pending + ".jsonl")
+    evidence.write_text(json.dumps({"type": "message", "role": "user", "content": "合成写作事项"})
+                        + "\n", encoding="utf-8")
+
+    def preview():
+        result = run(root, "--json")
+        assert result.returncode == 0, result.stderr
+        items = json.loads(result.stdout)
+        write_json(batch, items)
+        return {item["id"]: item for item in items}
+
+    def validate(proposals):
+        write_json(decisions, proposals)
+        result = run(root, "--validate", str(decisions), "--batch", str(batch), "--no-backup")
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    write_json(config, {"keywords": {name: ["写作事项"]}, "custom_categories": [custom]})
+    candidate = preview()[pending]
+    title = f"{candidate['ymd']}｜{name}｜合成标题"
+    proposed = {"id": pending, "category": name, "title": title}
+    check("自定义类别默认启用，可给关键词提示并通过新标题校验",
+          candidate["suggested_category"] == name
+          and validate([proposed])["writable_count"] == 1)
+
+    retired = {**custom, "enabled": False}
+    replacement = {**custom, "name": "内容创作"}
+    categories = [retired, replacement]
+    write_json(config, {"custom_categories": categories, "keywords": {name: ["写作事项"]}})
+    verdict = validate([proposed])
+    check("预览后停用类别，新标题被拒绝",
+          verdict["writable"] == []
+          and [(item["id"], "已停用" in item["reason"]) for item in verdict["rejected"]] == [(pending, True)])
+
+    historical = f"{fixture.ymd(5)}｜{name}｜正文｜保留尾空格 "
+    conn = sqlite3.connect(home / "workbuddy.db")
+    with conn:
+        conn.execute("UPDATE sessions SET custom_title=? WHERE id=?", (historical, old))
+    conn.close()
+    items = preview()
+    refresh = {"id": old, "category": name, "title": f"{items[old]['ymd']}｜{name}｜正文｜保留尾空格 "}
+    verdict = validate([refresh])
+    check("已停用类别不再提示，历史标题逐字刷新并通过校验",
+          items[pending]["suggested_category"] != name and items[old]["status"] == "refresh"
+          and items[old]["new_title"] == refresh["title"]
+          and verdict["writable"] == [{"id": old, "title": refresh["title"], "status": "refresh"}])
+    renamed = {**proposed, "category": "内容创作", "title": f"{candidate['ymd']}｜内容创作｜合成标题"}
+    check("改名后新标题可使用新类别",
+          validate([renamed])["writable_count"] == 1)
+    reset = run(root, "--reset-config")
+    check("重置配置保留自定义类别及停用状态",
+          reset.returncode == 0 and json.loads(config.read_text(encoding="utf-8"))["custom_categories"] == categories)
+    write_json(config, {"custom_categories": []})
+    check("误删类别后历史标题进入 HOLD，旧刷新决策被拒绝",
+          validate([refresh])["writable"] == [] and preview()[old]["status"] == "HOLD")
+
+    write_json(config, {"custom_categories": [
+        custom, retired, {**custom, "name": "工作"}, {**custom, "name": "甲｜乙"},
+        {**custom, "name": "坏开关", "enabled": "false"},
+    ]})
+    result = run(root, "--json")
+    check("重名、内置冲突、非法分隔符和非布尔开关分别告警",
+          result.returncode == 0 and result.stderr.count("无效或重名，已忽略") == 5
+          and next(item for item in json.loads(result.stdout) if item["id"] == old)["status"] == "HOLD")
 
 
 if __name__ == "__main__":

@@ -45,7 +45,7 @@ AR｜260807｜工作｜某项目现场核查-访谈
 - **首尾取证**：判断类别时读会话的首条用户消息 + 末 3 条消息，避免"只看开头"的误判
 - **幂等且防漂移**：活跃日和 AR 状态一致时跳过。前缀需要更新时保留原类别和正文
 - **可回溯**：写入前自动导出旧标题快照，出问题能查
-- **可配置**：归档阈值、快照开关和提示词放在 `config.json`，可用 `--reset-config` 恢复该文件的默认值
+- **可配置**：归档阈值、快照开关、自定义类别和提示词放在 `config.json`
 - **零依赖**：只用 Python 3.9+ 标准库
 
 ---
@@ -108,6 +108,7 @@ python scripts/prepare_titles.py --validate "<临时目录>/decisions.json" --ba
   "backup": true,
   "backup_keep": 10,
   "limit": 0,
+  "custom_categories": [],
   "keywords": { "工作": [], "个人": [], "学习": [], "研究": [] }
 }
 ```
@@ -119,6 +120,7 @@ python scripts/prepare_titles.py --validate "<临时目录>/decisions.json" --ba
 | `backup` | 是否生成旧标题快照 | `true` |
 | `backup_keep` | 保留最近几份快照，`0` 表示全留 | 10 |
 | `limit` | 默认处理条数，`0` 表示不限 | 0 |
+| `custom_categories` | 自定义事项类别，支持启用和停用 | 空 |
 | `keywords` | 你自己的项目名/公司名，用于分类 | 空 |
 
 **优先级**：命令行参数 > `config.json` > 内置默认值。
@@ -134,6 +136,21 @@ python scripts/prepare_titles.py --validate "<临时目录>/decisions.json" --ba
 ```
 
 `--doctor` 在 `AR` 占比超过 50% 时会提示这一点。
+
+### 新增或停用类别
+
+在现有的 `config.json` 中加入 `custom_categories`。每个类别填写名称和一句判定说明，`enabled` 省略时默认为 `true`。
+
+```json
+{
+  "custom_categories": [
+    {"name": "写作", "description": "公众号文章、视频脚本等面向发布的创作", "enabled": true}
+  ],
+  "keywords": {"写作": ["公众号初稿"]}
+}
+```
+
+停用时把 `enabled` 改为 `false`。旧标题仍可更新日期和 `AR｜`，新标题只使用启用的类别。要改名，就新增新名称、停用旧名称。直接删除旧条目后，相关旧标题会暂缓处理，补回条目即可继续刷新。运行 `--reset-config` 会保留自定义类别及其启停状态。
 
 ### 自定义分类词表
 
@@ -161,7 +178,7 @@ python scripts/prepare_titles.py --validate "<临时目录>/decisions.json" --ba
 
 - **`YYMMDD`**：最后活跃日期（北京时间）
 - **分隔符**：中文全角竖线 `｜`
-- **事项类别**：`工作` / `研究` / `个人` / `学习` / `待定`
+- **事项类别**：`工作` / `研究` / `个人` / `学习` / `待定`，以及配置中的自定义类别
   - 历史标题中的 `待定` 仍是合法类别
 - **主要内容**：项目名 + 主要事项
 

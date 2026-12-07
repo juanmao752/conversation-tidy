@@ -4,6 +4,7 @@
   "backup": true,
   "backup_keep": 10,
   "limit": 0,
+  "custom_categories": [],
   "keywords": {
     "工作": [],
     "个人": [],

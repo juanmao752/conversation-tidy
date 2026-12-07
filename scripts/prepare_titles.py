@@ -36,6 +36,7 @@ CONFIG_PATH = os.path.join(SKILL_ROOT, "config.json")
 DEFAULT_CONFIG = {
     "first_run": True, "ar_days": 21, "backup": True, "backup_keep": 10, "limit": 0,
     "keywords": {"工作": [], "个人": [], "学习": [], "研究": []},
+    "custom_categories": [],
 }
 
 CATEGORIES = ["工作", "研究", "个人", "学习", "待定"]
@@ -96,10 +97,32 @@ def config_object(path):
     return None
 
 
-def keyword_lists(data):
+def custom_category_list(data):
+    if not isinstance(data, list):
+        print("[WARN] custom_categories 必须是数组，已忽略。", file=sys.stderr)
+        return []
+    names = Counter(item.get("name") for item in data
+                    if isinstance(item, dict) and isinstance(item.get("name"), str))
+    result = []
+    for index, item in enumerate(data, 1):
+        name = item.get("name") if isinstance(item, dict) else None
+        description = item.get("description") if isinstance(item, dict) else None
+        enabled = item.get("enabled", True) if isinstance(item, dict) else None
+        if (not isinstance(name, str) or not name or name != name.strip() or not name.isprintable()
+                or any(sep in name for sep in ("｜", "|")) or name in CATEGORIES or names[name] > 1
+                or len(name) > MAX_TITLE - len("AR｜YYMMDD｜｜字")
+                or not isinstance(description, str) or not clean(description)
+                or type(enabled) is not bool):
+            print(f"[WARN] custom_categories 第 {index} 项无效或重名，已忽略。", file=sys.stderr)
+            continue
+        result.append({"name": name, "description": description.strip(), "enabled": enabled})
+    return result
+
+
+def keyword_lists(data, allowed):
     result = {}
     for key, words in data.items():
-        if (key not in DEFAULT_CONFIG["keywords"] or not isinstance(words, list)
+        if (key not in allowed or not isinstance(words, list)
                 or any(not isinstance(word, str) or not word.strip() for word in words)):
             print("[WARN] 已忽略类别不明或格式错误的关键词列表。", file=sys.stderr)
             continue
@@ -109,14 +132,20 @@ def keyword_lists(data):
 
 def load_config():
     cfg = {**DEFAULT_CONFIG, "keywords": {k: [] for k in DEFAULT_CONFIG["keywords"]}}
+    keyword_categories = set(cfg["keywords"])
     if os.path.exists(CONFIG_PATH):
         data = config_object(CONFIG_PATH)
         if data is None:
             cfg["backup"] = False
+        elif "custom_categories" in data:
+            cfg["custom_categories"] = custom_category_list(data["custom_categories"])
+            keyword_categories.update(item["name"] for item in cfg["custom_categories"])
         for key, value in (data or {}).items():
             default = DEFAULT_CONFIG.get(key)
+            if key == "custom_categories":
+                continue
             if key == "keywords" and isinstance(value, dict):
-                cfg["keywords"].update(keyword_lists(value))
+                cfg["keywords"].update(keyword_lists(value, keyword_categories))
             elif type(default) is bool and type(value) is bool:
                 cfg[key] = value
             elif type(default) is int and type(value) is int and value >= 0:
@@ -127,26 +156,29 @@ def load_config():
                 print(f"[WARN] 配置项 {key} 无效，采用安全默认值或忽略。", file=sys.stderr)
     legacy = os.path.join(SKILL_ROOT, "keywords.json")
     if os.path.exists(legacy):
-        for key, words in keyword_lists(config_object(legacy) or {}).items():
-            cfg["keywords"][key] = list(dict.fromkeys(cfg["keywords"][key] + words))
+        for key, words in keyword_lists(config_object(legacy) or {}, keyword_categories).items():
+            cfg["keywords"][key] = list(dict.fromkeys(cfg["keywords"].get(key, []) + words))
     return cfg
 
 
 def write_default_config(reset=False):
     if os.path.exists(CONFIG_PATH) and not reset:
         print(f"config.json 已存在：{CONFIG_PATH}（未覆盖）")
-        print("如需恢复内置默认值，用 --reset-config（会覆盖当前个人配置）。")
+        print("如需恢复内置默认值，用 --reset-config（保留自定义类别，重置其他配置）。")
         return
+    cfg = dict(DEFAULT_CONFIG)
     if reset and os.path.exists(CONFIG_PATH):
         try:
             with open(CONFIG_PATH, encoding="utf-8-sig") as f:
                 old = json.load(f)
+            if isinstance(old, dict) and "custom_categories" in old:
+                cfg["custom_categories"] = old["custom_categories"]
+                print("已保留 custom_categories，供识别旧标题。")
             for k in DEFAULT_CONFIG:
-                if isinstance(old, dict) and k in old and old[k] != DEFAULT_CONFIG[k]:
+                if k != "custom_categories" and isinstance(old, dict) and k in old and old[k] != DEFAULT_CONFIG[k]:
                     print(f"覆盖：{k}（原值已被替换为默认值）")
         except Exception:
             pass
-    cfg = {k: (dict(v) if isinstance(v, dict) else v) for k, v in DEFAULT_CONFIG.items()}
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
     print(f"已{'重置' if reset else '生成'}配置：{CONFIG_PATH}")
@@ -246,12 +278,12 @@ def valid_ymd(s, today=None):
     return datetime.date(YM_MIN_YEAR, 1, 1) <= d <= today + datetime.timedelta(days=1)
 
 
-def parse_strict(title, today=None):
+def parse_strict(title, today=None, *, categories=CATEGORIES):
     m = STRICT.fullmatch(lstrip_mark(title))
     if not m:
         return None
     cat, body = m.group(3), m.group(4)
-    if cat not in CATEGORIES or not clean(body) or not valid_ymd(m.group(2), today):
+    if cat not in categories or not clean(body) or not valid_ymd(m.group(2), today):
         return None
     return bool(m.group(1)), m.group(2), cat, body
 
@@ -260,11 +292,11 @@ def looks_formatted(title):
     return bool(FORMATTED_SHAPE.match(lstrip_mark(title)))
 
 
-def suggest(body, text, extra):
+def suggest(body, text, extra, custom=()):
     """返回 (建议类别, 命中词, 弱词)。只作提示，不作定类。"""
     hay = (clean(body) + " " + clean(text)).lower()
-    for cat in ("工作", "研究", "学习", "个人"):
-        words = [w for w in list(extra.get(cat, [])) + SUGGEST[cat] if w]
+    for cat in (*SUGGEST, *custom):
+        words = [w for w in list(extra.get(cat, [])) + SUGGEST.get(cat, []) if w]
         hit = [w for w in words if w.lower() in hay]
         if hit:
             return cat, hit[:4], [w for w in WEAK if w in hay]
@@ -348,7 +380,7 @@ def row(sid, status, ymd=None, ar=False, old="", new=None, cat=None, reason=None
             "evidence": evidence, "note": note}
 
 
-def plan_row(r, now_ms, ar_days, extra):
+def plan_row(r, now_ms, ar_days, extra, *, custom_categories=()):
     sid, title, custom, status, transport, deleted, ms = r
     cur = (custom or title or "")
 
@@ -376,7 +408,9 @@ def plan_row(r, now_ms, ar_days, extra):
 
     ymd = ymd_of(ms)
     ar = bool(ar_days > 0 and age_days(ms, now_ms) > ar_days)
-    parsed = parse_strict(cur, datetime.datetime.fromtimestamp(now_ms / 1000, TZ_CN).date())
+    known_categories = [*CATEGORIES, *(item["name"] for item in custom_categories)]
+    parsed = parse_strict(cur, datetime.datetime.fromtimestamp(now_ms / 1000, TZ_CN).date(),
+                          categories=known_categories)
 
     if parsed:
         was_ar, was_ymd, cat, body = parsed
@@ -394,13 +428,14 @@ def plan_row(r, now_ms, ar_days, extra):
     if ambiguous:
         return row(sid, "HOLD", ymd, ar, cur, note="jsonl 归属不明（多个候选或属他人）")
     ev = "usable" if usable else "parsed" if parsed_ok else "found" if found else "missing"
-    s_cat, reason, weak = suggest(cur, head, extra)
+    s_cat, reason, weak = suggest(cur, head, extra,
+                                  (item["name"] for item in custom_categories if item["enabled"]))
     return row(sid, "pending", ymd, ar, cur, cat=s_cat, reason=reason, weak=weak,
                doubt=(not usable or s_cat is None or bool(weak)), head=head, tail=tail, evidence=ev,
                note="" if usable else "证据不可用，不得据此命名（校验层会拒绝）")
 
 
-def build(con, ar_days, extra, limit=0, *, rows=None):
+def build(con, ar_days, extra, limit=0, *, rows=None, custom_categories=()):
     now_ms = int(datetime.datetime.now(datetime.timezone.utc).timestamp() * 1000)
     rows = fetch_rows(con) if rows is None else rows
     stat = {"total": len(rows), "unchanged": 0, "refresh": 0, "pending": 0,
@@ -409,7 +444,7 @@ def build(con, ar_days, extra, limit=0, *, rows=None):
             "ar_eligible": 0, "evidence_insufficient": 0, "skipped_by_limit": 0}
     pending, refresh, diagnostic = [], [], []
     for r in rows:
-        item = plan_row(r, now_ms, ar_days, extra)
+        item = plan_row(r, now_ms, ar_days, extra, custom_categories=custom_categories)
         status = item["status"]
         stat[status] += 1
         if item["ar"]:
@@ -499,7 +534,7 @@ def load_batch(path):
     return by_id
 
 
-def decision_error(before, current, decision):
+def decision_error(before, current, decision, categories=CATEGORIES):
     if not before:
         return "不在预览批次内（超出 --limit、预览后新建、或批次文件不匹配）"
     if not current:
@@ -519,17 +554,17 @@ def decision_error(before, current, decision):
     title, cat = decision.get("title"), decision.get("category")
     if not isinstance(title, str):
         return f"title 必须是字符串，当前是 {type(title).__name__}"
-    if cat not in CATEGORIES:
-        return f"类别非法：{cat!r}"
     if len(title) > MAX_TITLE:
         return f"标题超长：{len(title)} > {MAX_TITLE}"
     if current["status"] == "refresh":
         if title != current["new_title"] or cat != current["suggested_category"]:
             return "已定稿项只能改前缀，类别与正文须逐字原样"
         return None
+    if cat not in categories:
+        return f"类别非法或已停用：{cat!r}"
     if title != title.strip() or title[:1] in ("\u200b", "\ufeff") or title[-1:] in ("\u200b", "\ufeff"):
         return "标题首尾含空白或零宽字符"
-    p = parse_strict(title)
+    p = parse_strict(title, categories=categories)
     if not p:
         return "标题结构不合规，须为合法日期、类别与非空单行正文"
     was_ar, ymd, pcat, _ = p
@@ -540,8 +575,9 @@ def decision_error(before, current, decision):
     return None
 
 
-def validate_decisions(con, decisions, batch, ar_days, extra, *, rows=None):
-    out, _ = build(con, ar_days, extra, rows=rows)
+def validate_decisions(con, decisions, batch, ar_days, extra, *, rows=None, custom_categories=()):
+    out, _ = build(con, ar_days, extra, rows=rows, custom_categories=custom_categories)
+    categories = [*CATEGORIES, *(item["name"] for item in custom_categories if item["enabled"])]
     by_id = {x["id"]: x for x in out if x["status"] in VALIDATABLE}
     counts = Counter(d.get("id") for d in decisions if isinstance(d.get("id"), str))
     writable, rejected, duplicates = [], [], set()
@@ -556,7 +592,7 @@ def validate_decisions(con, decisions, batch, ar_days, extra, *, rows=None):
                 duplicates.add(sid)
             continue
         item = by_id.get(sid)
-        reason = decision_error(batch.get(sid), item, d)
+        reason = decision_error(batch.get(sid), item, d, categories)
         if reason:
             rejected.append({"id": sid, "reason": reason})
         else:
@@ -620,7 +656,8 @@ def write_backup(writable, rows, ar_days, keep, out_dir=None):
 # ---------- 体检 ----------
 
 def doctor(con, cfg):
-    _, st = build(con, cfg["ar_days"], cfg["keywords"], cfg["limit"])
+    _, st = build(con, cfg["ar_days"], cfg["keywords"], cfg["limit"],
+                  custom_categories=cfg["custom_categories"])
     print(f"数据库：{DB_PATH}")
     print(f"配置文件：{CONFIG_PATH if os.path.exists(CONFIG_PATH) else '（未创建，使用默认值）'}")
     print(f"生效参数：ar_days={cfg['ar_days']} backup={cfg['backup']} "
@@ -734,7 +771,8 @@ def main():
             return
         if args.validate:
             rows = fetch_rows(con)
-            res = validate_decisions(con, decisions, batch, cfg["ar_days"], cfg["keywords"], rows=rows)
+            res = validate_decisions(con, decisions, batch, cfg["ar_days"], cfg["keywords"],
+                                     rows=rows, custom_categories=cfg["custom_categories"])
             if cfg["backup"]:
                 try:
                     path = write_backup(res["writable"], rows, cfg["ar_days"],
@@ -747,7 +785,8 @@ def main():
             if res["rejected"]:
                 print(f"[WARN] {len(res['rejected'])} 条被拒绝", file=sys.stderr)
             return
-        out, st = build(con, cfg["ar_days"], cfg["keywords"], cfg["limit"])
+        out, st = build(con, cfg["ar_days"], cfg["keywords"], cfg["limit"],
+                        custom_categories=cfg["custom_categories"])
 
     if args.json:
         output_json(out, args.output)

@@ -1,6 +1,6 @@
 ---
 name: conversation-tidy
-version: 2.2.1
+version: 2.3.0
 description: 批量重命名 WorkBuddy 侧边栏会话标题，按「YYMMDD｜事项类别｜主要内容」格式统一，超期会话加「AR｜」前缀标记归档。适用于用户说「整理会话标题」「批量重命名会话」「会话改名」「会话归档标记」「tidy conversations」等需求。只读数据库取清单，写入必须走官方重命名接口，不直接改数据库。脚本只做机械层（日期/AR/格式/长度/证据状态/异常分流）并给出建议，类别与正文由 Agent 判定，写入前必须过 `--validate` 校验入口；带 config.json 集中配置、首次运行引导、健康检查（--doctor）、限量（--limit）与防漂移幂等（日期和 AR 相同的定稿标题直接跳过；前缀过期时保留类别和正文）。
 agent_created: true
 ---
@@ -40,7 +40,7 @@ agent_created: true
 
 ### 事项类别词表
 
-五类：`工作`｜`研究`｜`个人`｜`学习`｜`待定`
+内置五类：`工作`｜`研究`｜`个人`｜`学习`｜`待定`。另可在 `config.json` 的 `custom_categories` 中新增。
 
 | 类别 | 判定线索 |
 | :--- | :--- |
@@ -55,6 +55,10 @@ agent_created: true
 **词表只用于"建议"，不决定最终类别**：脚本给出 `suggested_category` 与命中词，供 Agent 参考；最终类别由 Agent 判定并经 `--validate` 校验。所以词表不再需要追求"覆盖全部情况"——它的作用是让 Agent 少走神，而不是替 Agent 下判断。
 
 要补充项目或公司简称，在 `config.json` 的 `keywords` 中按现有类别添加字符串列表。旧版 `keywords.json` 会合并。判断优先看会话为谁做、交付什么；脚本、转录、PPT 等手段只作参考。
+
+自定义类别条目示例：`{"name": "写作", "description": "面向发布的内容创作", "enabled": true}`。`name` 须唯一，不得与内置类别重名，须使用可打印字符，两端无空白，不得含 `｜` 或 `|`，最长 188 字符。`description` 为非空说明。`enabled` 须为布尔值，默认启用。无效条目告警并忽略。同名自定义条目全部忽略。
+
+新命名时，Agent 读取 `config.json`，结合已启用类别的说明和可选关键词判断。停用的类别仍参与旧标题的识别与刷新。改名时新增新名并停用旧名。旧名缺失时，形似定稿的标题进入 `HOLD`，补回旧名后可继续刷新。
 
 ### 取证规则
 
@@ -93,6 +97,7 @@ JSONL 解析要点：消息行为 `{"type":"message","role":"user|assistant","co
   "backup": true,
   "backup_keep": 10,
   "limit": 0,
+  "custom_categories": [],
   "keywords": { "工作": [], "个人": [], "学习": [], "研究": [] }
 }
 ```
@@ -105,6 +110,7 @@ JSONL 解析要点：消息行为 `{"type":"message","role":"user|assistant","co
 | `backup_keep` | 保留最近几份快照；`0` 表示全留 | 10 |
 | `limit` | 默认处理条数；`0` 表示不限 | 0 |
 | `keywords` | 自定义项目名/公司名 | 空 |
+| `custom_categories` | 用户新增的类别与启停状态 | 空 |
 
 **优先级**：命令行参数 > `config.json` > 内置默认值。命令行适合临时覆盖（`--limit 5` 只跑一次），`config.json` 适合长期固化。
 
@@ -120,7 +126,7 @@ JSONL 解析要点：消息行为 `{"type":"message","role":"user|assistant","co
 | :--- | :--- |
 | 新版本新增字段，你的 config 没有 | 读取时按内置默认值补齐，无需手动迁移 |
 | 新版本废弃字段，你的 config 还留着 | 忽略并使用默认值，`--doctor` 会告警列出这些键 |
-| 恢复默认配置 | `--reset-config` 覆盖 `config.json`，只报告更改的字段。旧版 `keywords.json` 原样保留，词条继续合并 |
+| 恢复默认配置 | `--reset-config` 重置其他配置项，保留 `custom_categories` 及启停状态。旧版 `keywords.json` 原样保留，词条继续合并 |
 | 只想改一两项 | 直接编辑 `config.json`，或命令行临时覆盖（`--ar-days 60`） |
 
 注意默认值变更不会自动影响已存在的 config：**你显式写过的值永远优先**。如果某版本调整了默认值而想跟随，用 `--reset-config` 后重新填个人项。
@@ -183,7 +189,7 @@ python scripts/prepare_titles.py --json --limit 10 --output "<临时目录>/prev
 
 ### 步骤 2：Agent 判定
 
-对每条证据为 `usable` 的 `pending`，查看首尾证据，按本文件的事项定义拟正文与类别。证据不足或类别确实不明确时暂缓，并汇总给用户确认。机械型 `refresh` 直接使用预览中的 `new_title` 作为决策标题，类别取 `suggested_category`。其他状态不提交决策。
+对每条证据为 `usable` 的 `pending`，查看首尾证据，按本文件与配置中已启用的类别定义拟正文与类别。证据不足或类别确实不明确时暂缓，并汇总给用户确认。机械型 `refresh` 直接使用预览中的 `new_title` 作为决策标题，类别取 `suggested_category`，即使该类别已停用。其他状态不提交决策。
 
 ### 步骤 3：校验与快照
 
@@ -258,6 +264,8 @@ python scripts/prepare_titles.py --validate "<临时目录>/decisions.json" --ba
 ---
 
 ## 八、变更记录
+
+- 2026-12-07 v2.3.0：支持从配置新增和停用类别。停用的类别继续识别旧标题，重置配置时保留自定义类别。
 
 - 2026-12-07 v2.2.1：加入可校验的六文件打包入口与运行 JSON 忽略规则，统一临时路径示例，并补齐输出回执及 JSONL 命名诊断。收紧兼容 JSONL 文件名的 UUID 边界与声明次数。
 
