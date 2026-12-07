@@ -75,6 +75,7 @@ FORMATTED_SHAPE = re.compile(r"^(?:AR[\s\u200b\ufeff]*｜[\s\u200b\ufeff]*)?[0-9
 STRICT = re.compile(r"(AR｜)?([0-9]{6})｜([^｜]+)｜([^\r\n]+)")
 LEFT_MARKS = re.compile(r"^[\s\u200b\ufeff]+")
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+UUID_TOKEN_RE = re.compile(r"(?<![0-9a-fA-F])" + UUID_RE.pattern + r"(?![0-9a-fA-F])")
 
 SHORT_UUID_RE = re.compile(r"[0-9a-fA-F]{8}")
 
@@ -278,10 +279,12 @@ def find_jsonl(sid):
         return (hits[0], False) if len(hits) == 1 else (None, True)
     prefix = glob.escape(sid[:8])
     candidates = glob.glob(os.path.join(PROJECTS, "**", prefix + "*.jsonl"), recursive=True)
-    declared = [
-        path for path in candidates
-        if {value.lower() for value in UUID_RE.findall(pathlib.Path(path).stem)} == {sid.lower()}
-    ]
+    declared = []
+    for path in candidates:
+        stem = pathlib.Path(path).stem.lower()
+        # 先数所有 UUID 形态片段，避免忽略另一个边界不合法的 ID。
+        if UUID_RE.findall(stem) == [sid.lower()] and UUID_TOKEN_RE.search(stem):
+            declared.append(path)
     if len(declared) == 1:
         return declared[0], False
     return None, bool(candidates)

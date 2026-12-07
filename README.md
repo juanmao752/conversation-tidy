@@ -162,7 +162,7 @@ python scripts/prepare_titles.py --validate "<临时目录>/decisions.json" --ba
 - **`YYMMDD`**：最后活跃日期（北京时间）
 - **分隔符**：中文全角竖线 `｜`
 - **事项类别**：`工作` / `研究` / `个人` / `学习` / `待定`
-  - `待定` 是规则判不出来时的出口，会交给 Agent 复核，不会硬塞进某一类
+  - 历史标题中的 `待定` 仍是合法类别
 - **主要内容**：项目名 + 主要事项
 
 ---
@@ -186,7 +186,7 @@ python scripts/prepare_titles.py --validate "<临时目录>/decisions.json" --ba
 - 依赖 WorkBuddy 的内部表结构（`sessions` 表），版本大改可能失效——只会失效，不会损坏数据
 - 会话记录缺失、归属不明或无可见的用户正文时，暂停新命名。仅有短 ID 的文件也会暂缓
 - 脚本本地读取证据，预览包含原标题及首尾片段，会由 Agent 消费。预览和决策文件都应留在本次任务的临时目录
-- `待定` 类需要 Agent 人工复核，不能全自动
+- 待命名会话由 Agent 结合首尾证据判定类别。事项仍不明确时暂缓命名，交用户确认
 - 活库读取失败时先检查 WorkBuddy 与 WAL 权限。`--doctor --immutable-snapshot` 只用于已确认静止的数据库快照
 - 从源码根目录运行 `python scripts/pack.py`，生成 `dist/conversation-tidy-<版本>.zip` 并校验条目。运行包仅包含 `SKILL.md`、`README.md`、`LICENSE`、`.gitignore`、`config.example.json` 和 `scripts/prepare_titles.py`。个人配置、快照、运行 JSON、测试、Git 元数据和打包工具留在包外
 

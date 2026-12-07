@@ -6,6 +6,7 @@
       批次绑定、重复提交、证据门槛、正文逐字、输入类型、无降级读取。
 """
 import json, os, re, shutil, sqlite3, subprocess, sys, tempfile, time, zipfile
+import warnings
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -155,18 +156,6 @@ def main():
               and any("不在预览批次内" in x["reason"] for x in json.loads(r1.stdout)["rejected"]),
               r1.stdout[:200])
 
-        # S1b 预览后标题变化 → 拒绝
-        alt = os.path.join(root, "altered.json")
-        clone = json.loads(json.dumps(items))
-        for x in clone:
-            if x["id"] == good["id"]:
-                x["old_title"] = "被改过的手工标题"
-        write_json(alt, clone)
-        r2 = validate({"decisions": [{"id": good["id"], "category": "工作", "title": base_title}]}, alt, "d_alt.json")
-        check("预览后原标题被改 → 拒绝并提示重新预览",
-              any("重新预览" in x["reason"] for x in json.loads(r2.stdout)["rejected"]),
-              r2.stdout[:200])
-
         # S2 重复提交 → 全组拒绝
         r3 = validate({"decisions": [
             {"id": good["id"], "category": "工作", "title": base_title},
@@ -198,10 +187,12 @@ def main():
              "title": f"{refr['ymd']}｜工作｜被改掉的正文"},
         ]}, preview, "d_misc.json")
         res5 = json.loads(r5.stdout)
-        reasons = " | ".join(x["reason"] for x in res5["rejected"])
-        check("不属于本批次 id → 拒绝", "不存在-0000" in {x["id"] for x in res5["rejected"]})
-        check("非法类别 → 拒绝", "类别非法" in reasons)
-        check("已定稿项改正文 → 拒绝", "逐字原样" in reasons)
+        reasons = {x["id"]: x["reason"] for x in res5["rejected"]}
+        check("三条非法决策各自拒绝且不进入可写清单",
+              r5.returncode == 0 and res5["writable"] == [] and len(res5["rejected"]) == 3)
+        check("不属于本批次 id → 拒绝", "不在预览批次内" in reasons.get("不存在-0000", ""))
+        check("非法类别 → 拒绝", "类别非法" in reasons.get(good["id"], ""))
+        check("已定稿项改正文 → 拒绝", "逐字原样" in reasons.get(refr["id"], ""))
 
         # S6b refresh 正文插入零宽 → 拒绝
         r6 = validate({"decisions": [{"id": "zw-body-0021", "category": "工作",
@@ -232,9 +223,17 @@ def main():
         # ---------- 单元：AR 边界 ----------
         now = 1_800_000_000_000
         base = now - 21 * 86400000
-        check("恰好 21 天 → 不标 AR", pt.age_days(base, now) == 21)
-        check("21 天减 1 毫秒 → 不标 AR", not (pt.age_days(base + 1, now) > 21))
-        check("21 天多 1 毫秒 → 标 AR", pt.age_days(base - 1, now) > 21)
+        for offset, label, expected in (
+            (0, "恰好 21 天 → 不标 AR", False),
+            (1, "21 天减 1 毫秒 → 不标 AR", False),
+            (-1, "21 天多 1 毫秒 → 标 AR", True),
+        ):
+            ms = base + offset
+            title = f"{pt.ymd_of(ms)}｜工作｜原正文"
+            item = pt.plan_row(("ar-boundary", title, None, "completed", "local", None, ms), now, 21, {})
+            expected_status = "refresh" if expected else "unchanged"
+            check(label, item["ar"] is expected and item["status"] == expected_status
+                  and item["new_title"] == ("AR｜" + title if expected else None))
 
         # ---------- 单元：严格解析 ----------
         check("合法三段通过", pt.parse_strict("261207｜工作｜方案") is not None)
@@ -326,6 +325,17 @@ def run_boundary_regressions(root):
     preview = get_preview()
     by = {r["id"]: r for r in preview}
     check("双 UUID 不归给任何一条", all(by[x]["status"] == "HOLD" and not by[x]["head"] for x in (a, b)))
+    Path(projects, f"{a}-{b}.jsonl").unlink()
+    for stem, label, status, head in (
+        (a + "a", "UUID 紧跟十六进制字符 → HOLD", "HOLD", ""),
+        (a + "-" + a, "同一个 UUID 写两遍 → HOLD", "HOLD", ""),
+        (a + "-" + b + "a", "合法 UUID 混有另一个畸形 UUID → HOLD", "HOLD", ""),
+        (a + "-backup", "分隔符后的兼容后缀仍正常取证", "pending", "合成证据"),
+    ):
+        message(stem, "合成证据")
+        item = next(r for r in get_preview() if r["id"] == a)
+        check(label, item["status"] == status and item["head"] == head and item["tail"] == head)
+        Path(projects, stem + ".jsonl").unlink()
     check("全角空格保护手工两段标题", by[manual]["status"] == "HOLD")
     check("未来日期、尾部换行保守 HOLD", all(by[x]["status"] == "HOLD" for x in ("future", "trailing-newline")))
     check("只有零宽字符的用户消息不可用", by[no_text]["evidence"] == "parsed")
@@ -354,8 +364,11 @@ def run_boundary_regressions(root):
     current = get_preview()
     c.execute("UPDATE sessions SET last_activity_at=? WHERE id=?", (stamp + 1, pending))
     c.commit()
-    _, verdict = validate(current, [valid], "--no-backup")
-    check("同日活跃时间变化拒绝旧决策", not verdict["writable"])
+    res, verdict = validate(current, [valid], "--no-backup")
+    check("同日活跃时间变化拒绝旧决策",
+          res.returncode == 0 and verdict["writable"] == []
+          and [(r["id"], r["reason"]) for r in verdict["rejected"]]
+          == [(pending, "首尾证据或活跃时间在预览之后变化，请重新预览")])
 
     current = get_preview()
     result, verdict = validate(current, [valid, exact_refresh, no_evidence])
@@ -403,6 +416,14 @@ def run_boundary_regressions(root):
     res = run(root, "--json", "--immutable-snapshot", home=home)
     check("immutable 快照不能生成可用于校验的预览", res.returncode != 0 and not res.stdout)
 
+    c.execute("UPDATE sessions SET custom_title=? WHERE id=?", ("新的手工标题", pending))
+    c.commit()
+    res, verdict = validate(current, [valid], "--no-backup")
+    check("预览后 SQLite 原标题被改 → 拒绝并提示重新预览",
+          res.returncode == 0 and verdict["writable"] == []
+          and [(r["id"], r["reason"]) for r in verdict["rejected"]]
+          == [(pending, "原标题在预览之后发生变化，请重新预览")])
+
     c.execute("PRAGMA journal_mode=wal").fetchone()
     c.execute("UPDATE sessions SET title=? WHERE id=?", ("WAL 最新标题", a))
     c.commit()
@@ -437,35 +458,43 @@ def run_release_regressions(root):
         shutil.copyfile(source / name, dst)
     for name in artifacts:
         write_json(release / name, {"sample": "仅为伪造的会话材料"})
+    for name in ("config.json", "backups/snapshot.json", "tests/fixture.json"):
+        dst = release / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        write_json(dst, {"sample": "仅为伪造的会话材料"})
+    subprocess.run(["git", "init", "-q", "."], cwd=release, check=True, capture_output=True)
 
     packer = source / "scripts" / "pack.py"
     packaged = False
-    rejected_extra = False
-    if packer.is_file():
-        shutil.copyfile(packer, release / "scripts" / "pack.py")
-        proc = subprocess.run([sys.executable, "-B", str(release / "scripts" / "pack.py")],
-                              cwd=root, capture_output=True, encoding="utf-8")
-        version = re.search(r"^version: (.+)$",
-                            (release / "SKILL.md").read_text(encoding="utf-8"), re.M)[1]
-        archive = release / "dist" / f"conversation-tidy-{version}.zip"
-        expected = {f"conversation-tidy/{name}" for name in allowed}
-        if proc.returncode == 0 and archive.is_file():
-            with zipfile.ZipFile(archive) as z:
-                packaged = (set(z.namelist()) == expected and len(z.namelist()) == len(expected)
-                            and z.testzip() is None and "未纳入" in proc.stdout)
-            bad = Path(root) / "archive-with-extra.zip"
-            shutil.copyfile(archive, bad)
-            with zipfile.ZipFile(bad, "a") as z:
-                z.writestr("conversation-tidy/preview.json", "伪造的额外条目")
-            proc = subprocess.run(
-                [sys.executable, "-B", "-c",
-                 "from pack import verify_archive; verify_archive(__import__('sys').argv[1])",
-                 str(bad)], cwd=release / "scripts", capture_output=True, encoding="utf-8")
-            rejected_extra = proc.returncode != 0 and "ZIP 条目不符合白名单" in proc.stderr
+    shutil.copyfile(packer, release / "scripts" / "pack.py")
+    proc = subprocess.run([sys.executable, "-B", str(release / "scripts" / "pack.py")],
+                          cwd=root, capture_output=True, encoding="utf-8")
+    version = re.search(r"^version: (.+)$",
+                        (release / "SKILL.md").read_text(encoding="utf-8"), re.M)[1]
+    archive = release / "dist" / f"conversation-tidy-{version}.zip"
+    expected = sorted(f"conversation-tidy/{name}" for name in allowed)
+    if proc.returncode == 0 and archive.is_file():
+        with zipfile.ZipFile(archive) as z:
+            packaged = (sorted(z.namelist()) == expected and z.testzip() is None
+                        and "未纳入" in proc.stdout)
     check("T1 独立打包入口只纳入 6 个白名单文件", packaged,
-          "缺少仓库打包入口或未生成精确白名单")
-    check("T1 多塞入一个预览文件时归档校验明确失败", rejected_extra,
-          "旧版没有归档校验器可拒绝额外条目")
+          proc.stderr or "未生成精确白名单")
+    bad = Path(root) / "invalid-archive.zip"
+    for label, entries in (
+        ("含额外预览文件", expected + ["conversation-tidy/preview.json"]),
+        ("含重复白名单文件", expected + [expected[0]]),
+        ("缺少白名单文件", expected[1:]),
+    ):
+        with warnings.catch_warnings(), zipfile.ZipFile(bad, "w") as z:
+            warnings.filterwarnings("ignore", message="Duplicate name: ", category=UserWarning)
+            for entry in entries:
+                z.writestr(entry, "合成测试条目")
+        result = subprocess.run(
+            [sys.executable, "-B", "-c",
+             "from pack import verify_archive; verify_archive(__import__('sys').argv[1])",
+             str(bad)], cwd=release / "scripts", capture_output=True, encoding="utf-8")
+        check(f"T1 归档{label} → 校验拒绝",
+              result.returncode != 0 and "ZIP 条目不符合白名单" in result.stderr)
 
     docs = [(source / name).read_text(encoding="utf-8") for name in ("README.md", "SKILL.md")]
     bare_path = re.compile(r"""(?:--output|--batch|--validate)\s+["']?(?:preview|verdict|decisions)[\w.-]*\.json""")
@@ -473,7 +502,6 @@ def run_release_regressions(root):
           all(not bare_path.search(doc) and "python scripts/pack.py" in doc for doc in docs),
           "旧文档有裸运行文件名或未给出独立打包命令")
 
-    subprocess.run(["git", "init", "-q", "."], cwd=release, check=True, capture_output=True)
     result = subprocess.run(["git", "check-ignore", "--no-index", "--",
                              *sorted(artifacts), "config.example.json"], cwd=release,
                             capture_output=True, encoding="utf-8")
