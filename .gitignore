@@ -1,0 +1,16 @@
+# 本地个人配置（含自定义项目名，每人不同，不入库）
+keywords.json
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 系统残留
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
+
+# 打包产物
+*.zip
