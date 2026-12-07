@@ -17,5 +17,10 @@ desktop.ini
 # 运行时生成的旧标题快照（本地留痕，不入库）
 backups/
 
+# 防止预览、决策和校验结果误入版本库
+preview*.json
+decisions*.json
+verdict*.json
+
 # 打包产物
 *.zip

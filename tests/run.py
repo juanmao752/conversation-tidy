@@ -5,7 +5,9 @@
 覆盖：动作合同、格式严格化、日期与 AR、证据三态、jsonl 归属、异常分流、
       批次绑定、重复提交、证据门槛、正文逐字、输入类型、无降级读取。
 """
-import json, os, shutil, subprocess, sys, tempfile
+import json, os, re, shutil, sqlite3, subprocess, sys, tempfile, time, zipfile
+from datetime import datetime, timedelta
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SKILL = os.path.dirname(HERE)
@@ -26,7 +28,8 @@ def check(name, cond, detail=""):
 
 def run(root, *args, home=None):
     env = dict(os.environ, WORKBUDDY_HOME=home or os.path.join(root, ".workbuddy"))
-    return subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, text=True, env=env)
+    script = os.path.join(root, "skill", "scripts", "prepare_titles.py")
+    return subprocess.run([sys.executable, script, *args], capture_output=True, encoding="utf-8", env=env)
 
 
 def write_json(path, obj):
@@ -38,6 +41,9 @@ def write_json(path, obj):
 def main():
     root = tempfile.mkdtemp(prefix="ctidy-test-")
     try:
+        isolated_scripts = os.path.join(root, "skill", "scripts")
+        os.makedirs(isolated_scripts)
+        shutil.copyfile(SCRIPT, os.path.join(isolated_scripts, "prepare_titles.py"))
         fixture.build(root)
         preview = os.path.join(root, "preview.json")
 
@@ -125,7 +131,7 @@ def main():
             dpath = write_json(os.path.join(root, name),
                                decisions if isinstance(decisions, dict) else
                                {"decisions": decisions})
-            return run(root, "--validate", dpath, "--batch", batch)
+            return run(root, "--validate", dpath, "--batch", batch, "--no-backup")
 
         # S1 前置：缺 --batch 必须拒绝
         d1 = write_json(os.path.join(root, "d_nobatch.json"),
@@ -207,7 +213,7 @@ def main():
         # S8 输入类型
         bad = write_json(os.path.join(root, "d_bad.json"), {"decisions": {"id": good["id"]}})
         p8 = run(root, "--validate", bad, "--batch", preview)
-        check("decisions 不是数组 → 非 0 退出（不静默成功）", p8.returncode != 0)
+        check("decisions 不是数组 → 非 0 退出（不静默成功）", p8.returncode != 0 and "decisions 必须是数组" in p8.stderr and not p8.stdout)
         r9 = validate({"decisions": [{"id": good["id"], "category": "工作", "title": 123}]},
                       preview, "d_type.json")
         check("title 不是字符串 → 该条被拒（不抛异常）",
@@ -221,7 +227,7 @@ def main():
             f.write("这不是数据库" * 20)
         p5 = run(root, "--json", "--no-backup", home=bad_home)
         check("库文件损坏 → 非 0 退出，不静默降级读旧状态",
-              p5.returncode != 0 and not p5.stdout.strip().startswith("["))
+              p5.returncode != 0 and "无法以只读方式读取数据库" in p5.stderr and not p5.stdout)
 
         # ---------- 单元：AR 边界 ----------
         now = 1_800_000_000_000
@@ -249,6 +255,8 @@ def main():
             check("含 # 的路径仍带 mode=ro", pt.db_uri().endswith("?mode=ro"))
         finally:
             pt.DB_PATH = old
+        run_boundary_regressions(root)
+        run_release_regressions(root)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -258,6 +266,273 @@ def main():
             print("  FAIL", f)
         return 1
     return 0
+
+
+def run_boundary_regressions(root):
+    home = os.path.join(root, "boundary")
+    projects = os.path.join(home, "projects")
+    os.makedirs(projects)
+    db = os.path.join(home, "workbuddy.db")
+    c = sqlite3.connect(db)
+    c.executescript(fixture.SCHEMA)
+    today = datetime.now(fixture.CN).replace(hour=0, minute=0, second=0, microsecond=0)
+    stamp = int(today.timestamp() * 1000) + 1
+    ymd = today.strftime("%y%m%d")
+    yesterday = (today - timedelta(days=1)).strftime("%y%m%d")
+    a = "abcdef12-1111-4000-8000-000000000001"
+    b = "abcdef12-2222-4000-8000-000000000002"
+    pending, refresh, manual, no_text = "pending", "refresh", "manual", "no-text"
+
+    def add(sid, title, custom=None, at=stamp):
+        c.execute("INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?)",
+                  (sid, title, custom, "completed", at, at, None, at, "local"))
+
+    def message(name, text, append=False):
+        path = os.path.join(projects, name + ".jsonl")
+        with open(path, "a" if append else "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "message", "role": "user", "content": text},
+                               ensure_ascii=False) + "\n")
+
+    add(a, "A 的原标题")
+    add(b, "B 的原标题")
+    add(pending, "自动标题", "手工原标题")
+    add(refresh, f"\ufeff{yesterday}｜工作｜甲\u200b乙 ")
+    add(manual, f"\u3000{ymd}｜手工两段标题")
+    add(no_text, "资料")
+    add("future", "390101｜工作｜未来标题")
+    add("trailing-newline", f"{yesterday}｜工作｜正文\n")
+    c.commit()
+    message(a + "-" + b, "归属不明的材料")
+    message(pending, "整理申报材料")
+    message(manual, "请别改这条")
+    message(no_text, "\u200b")
+    batch_file = os.path.join(root, "boundary-preview.json")
+    decisions_file = os.path.join(root, "boundary-decisions.json")
+
+    def get_preview(*flags):
+        res = run(root, "--json", "--no-backup", *flags, home=home)
+        assert res.returncode == 0, res.stderr
+        return json.loads(res.stdout)
+
+    def validate(items, decisions, *flags):
+        write_json(batch_file, items)
+        write_json(decisions_file, decisions)
+        res = run(root, "--validate", decisions_file, "--batch", batch_file, *flags, home=home)
+        return res, json.loads(res.stdout) if res.stdout else None
+
+    def dec(sid, title):
+        return {"id": sid, "category": "工作", "title": title}
+
+    preview = get_preview()
+    by = {r["id"]: r for r in preview}
+    check("双 UUID 不归给任何一条", all(by[x]["status"] == "HOLD" and not by[x]["head"] for x in (a, b)))
+    check("全角空格保护手工两段标题", by[manual]["status"] == "HOLD")
+    check("未来日期、尾部换行保守 HOLD", all(by[x]["status"] == "HOLD" for x in ("future", "trailing-newline")))
+    check("只有零宽字符的用户消息不可用", by[no_text]["evidence"] == "parsed")
+    check("限量优先证据可用的 pending；诊断项不占额度",
+          [r["id"] for r in get_preview("--limit", "1")
+           if r["status"] == "refresh" or r["status"] == "pending" and r["evidence"] == "usable"] == [pending])
+
+    valid = dec(pending, f"{ymd}｜工作｜整理材料")
+    exact_refresh = dec(refresh, by[refresh]["new_title"])
+    oversize = dec(pending, f"{ymd}｜工作｜" + "甲" * 191)
+    no_evidence = dec(no_text, f"{ymd}｜工作｜无证据")
+    res, verdict = validate(preview, [oversize, exact_refresh, no_evidence], "--no-backup")
+    assert res.returncode == 0, res.stderr
+    check("最终候选超长、缺证据各拒一次",
+          {r["id"] for r in verdict["rejected"]} == {pending, no_text}
+          and any("201 > 200" in r["reason"] for r in verdict["rejected"]))
+
+    # 模拟调用方，仅消费校验返回的 writable。
+    calls = [(r["id"], r["title"]) for r in verdict["writable"]]
+    check("模拟改名只调用通过项；BOM 历史标题原样刷新含正文尾空格",
+          calls == [(refresh, f"{ymd}｜工作｜甲\u200b乙 ")])
+    message(pending, "事项改为课程练习", append=True)
+    _, verdict = validate(preview, [valid], "--no-backup")
+    check("同日尾部证据变化（数据库未变化）拒绝旧决策",
+          not verdict["writable"] and "首尾证据" in verdict["rejected"][0]["reason"])
+    current = get_preview()
+    c.execute("UPDATE sessions SET last_activity_at=? WHERE id=?", (stamp + 1, pending))
+    c.commit()
+    _, verdict = validate(current, [valid], "--no-backup")
+    check("同日活跃时间变化拒绝旧决策", not verdict["writable"])
+
+    current = get_preview()
+    result, verdict = validate(current, [valid, exact_refresh, no_evidence])
+    assert result.returncode == 0, result.stderr
+    snap_dir = os.path.join(root, "skill", "backups")
+    first, = os.listdir(snap_dir)
+    with open(os.path.join(snap_dir, first), encoding="utf-8") as f:
+        snap = json.load(f)
+    check("快照只覆盖可写项，原始 title/custom_title 独立保存",
+          {r["id"] for r in snap["items"]} == {pending, refresh}
+          and snap["items"][0]["title"] == "自动标题"
+          and snap["items"][0]["custom_title"] == "手工原标题")
+    result, _ = validate(current, [valid])
+    check("重复快照不会覆盖第一份", result.returncode == 0 and len(os.listdir(snap_dir)) == 2)
+    denied_dir = os.path.join(root, "not-directory")
+    with open(denied_dir, "w", encoding="utf-8") as f:
+        f.write("占用目标目录路径")
+    result, verdict = validate(current, [valid], "--backup-dir", denied_dir)
+    check("快照无法写入时不返回可写清单",
+          result.returncode != 0 and verdict is None and "原值快照写入失败" in result.stderr)
+
+    output_path = os.path.join(root, "direct-preview.json")
+    res = run(root, "--json", "--output", output_path, home=home)
+    with open(output_path, encoding="utf-8") as f:
+        direct = json.load(f)
+    check("跨平台 --output 生成 UTF-8 预览且不打印候选正文",
+          res.returncode == 0 and not res.stdout and direct == current)
+    repeat = run(root, "--json", "--output", output_path, home=home)
+    check("--output 不覆盖已有文件", repeat.returncode != 0)
+    config_path = os.path.join(root, "skill", "config.json")
+    write_json(config_path, {"backup": "false", "ar_days": -1, "first_run": False,
+                             "keywords": {"研究": "不合法"}})
+    result, verdict = validate(current, [valid])
+    check("坏配置告警，字符串 false 不开启快照",
+          result.returncode == 0 and verdict["writable_count"] == 1
+          and "[WARN]" in result.stderr and len(os.listdir(snap_dir)) == 2)
+    res, verdict = validate([{**current[0], "status": []}], [valid], "--no-backup")
+    check("坏批次类型报清楚而非崩溃",
+          res.returncode != 0 and verdict is None and "预览批次第 1 条" in res.stderr
+          and "Traceback" not in res.stderr)
+    res, verdict = validate(current, [valid], "--limit", "1")
+    check("校验不接受被静默忽略的 --limit", res.returncode != 0 and verdict is None)
+    res, verdict = validate(current, [valid], "--immutable-snapshot")
+    check("immutable 快照不能做写入校验", res.returncode != 0 and verdict is None)
+    res = run(root, "--json", "--immutable-snapshot", home=home)
+    check("immutable 快照不能生成可用于校验的预览", res.returncode != 0 and not res.stdout)
+
+    c.execute("PRAGMA journal_mode=wal").fetchone()
+    c.execute("UPDATE sessions SET title=? WHERE id=?", ("WAL 最新标题", a))
+    c.commit()
+    c.execute("BEGIN IMMEDIATE")
+    c.execute("UPDATE sessions SET title=? WHERE id=?", ("未提交标题", a))
+    latest = get_preview()
+    check("WAL 活跃写事务期间读取已提交值",
+          next(r for r in latest if r["id"] == a)["old_title"] == "WAL 最新标题")
+    suffix_paths = [db + suffix for suffix in ("-wal", "-shm")]
+    if os.name != "nt" and all(os.path.exists(path) for path in suffix_paths):
+        try:
+            for path in suffix_paths:
+                os.chmod(path, 0)
+            if not any(os.access(path, os.R_OK) for path in suffix_paths):
+                res = run(root, "--json", "--no-backup", home=home)
+                check("WAL 不可读时不给过时候选", res.returncode != 0 and not res.stdout)
+        finally:
+            for path in suffix_paths:
+                os.chmod(path, 0o600)
+    c.close()
+
+
+def run_release_regressions(root):
+    source = Path(SKILL)
+    release = Path(root) / "release-fixture" / "conversation-tidy"
+    allowed = {".gitignore", "LICENSE", "README.md", "SKILL.md",
+               "config.example.json", "scripts/prepare_titles.py"}
+    artifacts = {"preview.json", "decisions-staged.json", "verdict-2.json"}
+    for name in allowed:
+        dst = release / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / name, dst)
+    for name in artifacts:
+        write_json(release / name, {"sample": "仅为伪造的会话材料"})
+
+    packer = source / "scripts" / "pack.py"
+    packaged = False
+    rejected_extra = False
+    if packer.is_file():
+        shutil.copyfile(packer, release / "scripts" / "pack.py")
+        proc = subprocess.run([sys.executable, "-B", str(release / "scripts" / "pack.py")],
+                              cwd=root, capture_output=True, encoding="utf-8")
+        version = re.search(r"^version: (.+)$",
+                            (release / "SKILL.md").read_text(encoding="utf-8"), re.M)[1]
+        archive = release / "dist" / f"conversation-tidy-{version}.zip"
+        expected = {f"conversation-tidy/{name}" for name in allowed}
+        if proc.returncode == 0 and archive.is_file():
+            with zipfile.ZipFile(archive) as z:
+                packaged = (set(z.namelist()) == expected and len(z.namelist()) == len(expected)
+                            and z.testzip() is None and "未纳入" in proc.stdout)
+            bad = Path(root) / "archive-with-extra.zip"
+            shutil.copyfile(archive, bad)
+            with zipfile.ZipFile(bad, "a") as z:
+                z.writestr("conversation-tidy/preview.json", "伪造的额外条目")
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c",
+                 "from pack import verify_archive; verify_archive(__import__('sys').argv[1])",
+                 str(bad)], cwd=release / "scripts", capture_output=True, encoding="utf-8")
+            rejected_extra = proc.returncode != 0 and "ZIP 条目不符合白名单" in proc.stderr
+    check("T1 独立打包入口只纳入 6 个白名单文件", packaged,
+          "缺少仓库打包入口或未生成精确白名单")
+    check("T1 多塞入一个预览文件时归档校验明确失败", rejected_extra,
+          "旧版没有归档校验器可拒绝额外条目")
+
+    docs = [(source / name).read_text(encoding="utf-8") for name in ("README.md", "SKILL.md")]
+    bare_path = re.compile(r"""(?:--output|--batch|--validate)\s+["']?(?:preview|verdict|decisions)[\w.-]*\.json""")
+    check("T1 两份文档使用显式临时目录并给出打包命令",
+          all(not bare_path.search(doc) and "python scripts/pack.py" in doc for doc in docs),
+          "旧文档有裸运行文件名或未给出独立打包命令")
+
+    subprocess.run(["git", "init", "-q", "."], cwd=release, check=True, capture_output=True)
+    result = subprocess.run(["git", "check-ignore", "--no-index", "--",
+                             *sorted(artifacts), "config.example.json"], cwd=release,
+                            capture_output=True, encoding="utf-8")
+    check("T2 三类运行 JSON 被忽略，配置模板仍可跟踪",
+          set(result.stdout.splitlines()) == artifacts,
+          f"旧规则仅匹配 {len(result.stdout.splitlines())} 个测试路径")
+
+    preview = os.path.relpath(os.path.join(root, "release-preview.json"))
+    result = run(root, "--json", "--output", preview)
+    with open(preview, encoding="utf-8") as f:
+        entries = json.load(f)
+    check("T3 预览回执在 stderr，含绝对路径和条数、不含会话证据",
+          result.returncode == 0 and not result.stdout
+          and f"已写入 {os.path.abspath(preview)}（{len(entries)} 条）" in result.stderr
+          and "问询函回复" not in result.stderr and "替某项目X" not in result.stderr,
+          "旧版写成文件后没有预览回执")
+    candidate = next(x for x in entries if x["id"] == "empty-title-0008")
+    decisions = write_json(os.path.join(root, "release-decisions.json"), {"decisions": [
+        {"id": candidate["id"], "category": "工作", "title": f"{candidate['ymd']}｜工作｜哨兵正文"},
+        {"id": "批次外", "category": "工作", "title": f"{candidate['ymd']}｜工作｜哨兵正文"},
+    ]})
+    verdict = os.path.relpath(os.path.join(root, "release-verdict.json"))
+    result = run(root, "--validate", decisions, "--batch", preview, "--no-backup", "--output", verdict)
+    with open(verdict, encoding="utf-8") as f:
+        outcome = json.load(f)
+    check("T3 校验回执含绝对路径和可写、拒绝数，不含标题",
+          result.returncode == 0 and not result.stdout and "哨兵正文" not in result.stderr
+          and outcome["writable_count"] == 1 and len(outcome["rejected"]) == 1
+          and f"已写入 {os.path.abspath(verdict)}（可写 1 条｜拒绝 1 条）" in result.stderr,
+          "旧版只有已有拒绝告警，没有校验回执")
+
+    home = Path(root) / "naming-fixture"
+    projects = home / "projects"
+    subagents = projects / "subagents"
+    subagents.mkdir(parents=True)
+    sid = "abcdef12-0000-0000-0000-000000000001"
+    conn = sqlite3.connect(home / "workbuddy.db")
+    now = int(time.time() * 1000)
+    conn.execute(fixture.SCHEMA)
+    conn.execute("INSERT INTO sessions VALUES(?,?,?,?,?,?,?,?,?)",
+                 (sid, "普通标题", None, "completed", now, now, None, now, "local"))
+    conn.commit()
+    conn.close()
+    for path in (projects / "abcdef12.jsonl", subagents / "01234567-0000-0000-0000-000000000001.jsonl",
+                 projects / "01234567-0000-0000-0000-000000000002-backup.jsonl"):
+        path.write_text("{}\n", encoding="utf-8")
+    result = run(root, "--doctor", home=str(home))
+    check("T4 体检区分完整名、短名和其他，覆盖 subagents 并提醒短名仍 HOLD",
+          result.returncode == 0
+          and "JSONL 命名：完整 UUID 1｜前 8 位短名 1｜其他 1" in result.stdout
+          and "[WARN] 短名文件不会被采用" in result.stdout and "HOLD 1" in result.stdout,
+          "旧版只报告 JSONL 归属不明和 HOLD")
+    (projects / "abcdef12.jsonl").unlink()
+    result = run(root, "--doctor", home=str(home))
+    check("T4 没有短名时仍给分布，但不发短名告警",
+          result.returncode == 0
+          and "JSONL 命名：完整 UUID 1｜前 8 位短名 0｜其他 1" in result.stdout
+          and "[WARN] 短名文件不会被采用" not in result.stdout,
+          "旧版没有无短名时的分布行")
 
 
 if __name__ == "__main__":

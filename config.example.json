@@ -1,5 +1,4 @@
 {
-  "_说明": "复制本文件为 config.json 后按需修改。config.json 不入库（含个人偏好），本模板入库供参考。所有字段可省略，省略时用内置默认值。",
   "first_run": true,
   "ar_days": 21,
   "backup": true,

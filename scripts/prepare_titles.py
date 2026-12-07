@@ -2,7 +2,7 @@
 """
 conversation-tidy 候选生成与写入校验。
 
-职责边界（v2.1，对应整改计划阶段 0–2 与阶段 0–2 复核裁定 S0–S9）：
+职责边界（v2.2）：
   机械层：查库、算日期、判 AR、格式校验、证据状态、长度校验、HOLD/error 判定
   建议层：给出「建议类别 + 命中词 + 弱词提示」，仅供参考，不是自动放行
   校验层：接收 Agent 决策 + 预览批次，两者对齐才输出可写清单
@@ -11,13 +11,14 @@ conversation-tidy 候选生成与写入校验。
 
 用法：
   python scripts/prepare_titles.py --doctor                     # 只读体检
-  python scripts/prepare_titles.py --json > preview.json         # 候选（stdout 纯 JSON）
-  python scripts/prepare_titles.py --validate d.json --batch preview.json
+  python scripts/prepare_titles.py --json --output "<临时目录>/preview.json"
+  python scripts/prepare_titles.py --validate "<临时目录>/decisions.json" --batch "<临时目录>/preview.json"
   python scripts/prepare_titles.py --init-config | --reset-config
 配置优先级：命令行 > config.json > 内置默认。Windows 用 `python`。
 """
 import sqlite3, json, glob, os, re, sys, argparse, datetime, pathlib
 from collections import deque, Counter
+from contextlib import closing
 
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
@@ -59,56 +60,74 @@ SUGGEST = {
 WEAK = ["内核", "标的", "估值", "上市公司", "面试", "课程", "读书", "笔记", "财报", "年报",
         "投融资", "资本运作", "投资者关系", "知识", "科普", "框架"]
 
-# 动作合同：每种状态是否产生拟写入项 / 是否读内容 / 是否允许自动写入
-# 这是全部断言的来源——tests/run.py 直接读它做交叉校验，不要只当注释。
+# 预览提案与最终校验资格是两个不同的属性，两者都不授权直接写入。
 CONTRACT = {
-    "pending":    {"writable": False, "reads": True,  "auto": False},
-    "refresh":    {"writable": True,  "reads": False, "auto": True},
-    "unchanged":  {"writable": False, "reads": False, "auto": False},
-    "skip_cloud": {"writable": False, "reads": False, "auto": False},
-    "HOLD":       {"writable": False, "reads": False, "auto": False},
-    "error":      {"writable": False, "reads": False, "auto": False},
+    "pending":    {"writable": False, "validate": True},
+    "refresh":    {"writable": True,  "validate": True},
+    "unchanged":  {"writable": False, "validate": False},
+    "skip_cloud": {"writable": False, "validate": False},
+    "HOLD":       {"writable": False, "validate": False},
+    "error":      {"writable": False, "validate": False},
 }
-# 校验层接受的状态（pending 需 Agent 定类，refresh 仅重算前缀）
-VALIDATABLE = {"pending", "refresh"}
+VALIDATABLE = {status for status, action in CONTRACT.items() if action["validate"]}
 
-FORMATTED_SHAPE = re.compile(r"^(AR｜)?(\d{6})｜")
-STRICT = re.compile(r"^(AR｜)?(\d{6})｜([^｜]+)｜(.+)$")
+FORMATTED_SHAPE = re.compile(r"^(?:AR[\s\u200b\ufeff]*｜[\s\u200b\ufeff]*)?[0-9]{6}[\s\u200b\ufeff]*｜")
+STRICT = re.compile(r"(AR｜)?([0-9]{6})｜([^｜]+)｜([^\r\n]+)")
+LEFT_MARKS = re.compile(r"^[\s\u200b\ufeff]+")
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+SHORT_UUID_RE = re.compile(r"[0-9a-fA-F]{8}")
 
 NULL_ID = "<空ID>"
 
 
 # ---------- 配置 ----------
 
+def config_object(path):
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    print(f"[WARN] {os.path.basename(path)} 必须是可读取的 JSON 对象。", file=sys.stderr)
+    return None
+
+
+def keyword_lists(data):
+    result = {}
+    for key, words in data.items():
+        if (key not in DEFAULT_CONFIG["keywords"] or not isinstance(words, list)
+                or any(not isinstance(word, str) or not word.strip() for word in words)):
+            print("[WARN] 已忽略类别不明或格式错误的关键词列表。", file=sys.stderr)
+            continue
+        result[key] = words
+    return result
+
+
 def load_config():
-    cfg = {k: (dict(v) if isinstance(v, dict) else v) for k, v in DEFAULT_CONFIG.items()}
+    cfg = {**DEFAULT_CONFIG, "keywords": {k: [] for k in DEFAULT_CONFIG["keywords"]}}
     if os.path.exists(CONFIG_PATH):
-        try:
-            with open(CONFIG_PATH, encoding="utf-8-sig") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                for k in DEFAULT_CONFIG:
-                    if k in data:
-                        cfg[k] = data[k]
-                kw = data.get("keywords")
-                if isinstance(kw, dict):
-                    for k in DEFAULT_CONFIG["keywords"]:
-                        if isinstance(kw.get(k), list):
-                            cfg["keywords"][k] = [str(x) for x in kw[k]]
-        except Exception as e:
-            print(f"[WARN] config.json 解析失败，改用内置默认值：{e}", file=sys.stderr)
+        data = config_object(CONFIG_PATH)
+        if data is None:
+            cfg["backup"] = False
+        for key, value in (data or {}).items():
+            default = DEFAULT_CONFIG.get(key)
+            if key == "keywords" and isinstance(value, dict):
+                cfg["keywords"].update(keyword_lists(value))
+            elif type(default) is bool and type(value) is bool:
+                cfg[key] = value
+            elif type(default) is int and type(value) is int and value >= 0:
+                cfg[key] = value
+            else:
+                if key == "backup":
+                    cfg[key] = False
+                print(f"[WARN] 配置项 {key} 无效，采用安全默认值或忽略。", file=sys.stderr)
     legacy = os.path.join(SKILL_ROOT, "keywords.json")
     if os.path.exists(legacy):
-        try:
-            with open(legacy, encoding="utf-8-sig") as f:
-                d = json.load(f)
-            if isinstance(d, dict):
-                for k, v in d.items():
-                    if k in cfg["keywords"] and isinstance(v, list):
-                        cfg["keywords"][k] = [str(x) for x in v] + cfg["keywords"][k]
-        except Exception:
-            pass
+        for key, words in keyword_lists(config_object(legacy) or {}).items():
+            cfg["keywords"][key] = list(dict.fromkeys(cfg["keywords"][key] + words))
     return cfg
 
 
@@ -130,6 +149,8 @@ def write_default_config(reset=False):
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
     print(f"已{'重置' if reset else '生成'}配置：{CONFIG_PATH}")
+    if reset and os.path.exists(os.path.join(SKILL_ROOT, "keywords.json")):
+        print("旧 keywords.json 已保留，其中的提示词继续生效。")
 
 
 # ---------- 连接与读取 ----------
@@ -209,31 +230,27 @@ def clean(s):
 
 
 def lstrip_mark(title):
-    """只剥左端的空白与零宽字符；右端与正文内部一个字节都不动（S6）。"""
-    return (title or "").lstrip(" \t\r\n\u200b\ufeff")
+    """仅规范化标题左端，正文保持原样。"""
+    return LEFT_MARKS.sub("", title or "", count=1)
 
 
-def valid_ymd(s):
-    """六位必须是真实日历日期，且不早于 2015 年（S6）。"""
+def valid_ymd(s, today=None):
+    if not isinstance(s, str) or not re.fullmatch(r"[0-9]{6}", s):
+        return False
     try:
-        d = datetime.datetime.strptime(s, "%y%m%d")
+        d = datetime.date(int("20" + s[:2]), int(s[2:4]), int(s[4:]))
     except ValueError:
         return False
-    return d.year >= YM_MIN_YEAR
+    today = today if today is not None else datetime.datetime.now(TZ_CN).date()
+    return datetime.date(YM_MIN_YEAR, 1, 1) <= d <= today + datetime.timedelta(days=1)
 
 
-def parse_strict(title):
-    """严格解析：三段齐全、类别合法、正文非空、日期合法。
-
-    返回 (ar, ymd, category, body)，其中 category 与 body 取自原文，逐字保留。
-    """
-    m = STRICT.match(lstrip_mark(title))
+def parse_strict(title, today=None):
+    m = STRICT.fullmatch(lstrip_mark(title))
     if not m:
         return None
     cat, body = m.group(3), m.group(4)
-    if cat not in CATEGORIES or not body.strip():
-        return None
-    if not valid_ymd(m.group(2)):
+    if cat not in CATEGORIES or not clean(body) or not valid_ymd(m.group(2), today):
         return None
     return bool(m.group(1)), m.group(2), cat, body
 
@@ -253,50 +270,29 @@ def suggest(body, text, extra):
     return None, [], [w for w in WEAK if w in hay]
 
 
-def find_jsonl(sid, all_ids):
-    """归属判定（S4）：以文件名自己声明的 ID 为准，不靠"唯一性"推断。
-
-    1. 精确名命中：唯一 → 采用；多份 → 歧义
-    2. 前缀候选：文件名里若含完整 UUID，必须等于 sid，否则丢弃（声明了别人的 ID 一律不采用）
-    3. 纯短名：只有「短名恰等于前缀」且「该前缀在库内唯一归属本会话」才采用
-    4. 其余 → 歧义
-    """
-    hits = glob.glob(os.path.join(PROJECTS, "**", sid + ".jsonl"), recursive=True)
-    if len(hits) == 1:
-        return hits[0], False
-    if len(hits) > 1:
-        return None, True
-    if len(sid) <= 8:
-        return None, False
-
-    prefix = sid[:8]
-    declared, short, dropped = [], [], 0
-    for f in glob.glob(os.path.join(PROJECTS, "**", prefix + "*.jsonl"), recursive=True):
-        stem = os.path.basename(f)[:-len(".jsonl")]
-        ids = UUID_RE.findall(stem)
-        if ids:
-            if any(i.lower() == sid.lower() for i in ids):
-                declared.append(f)
-            else:
-                dropped += 1              # 声明了别人的 ID → 与本会话无关，但要记下来
-            continue
-        short.append((f, stem))
-
-    if declared:
-        return (declared[0], False) if len(declared) == 1 else (None, True)
-    if len(short) == 1 and short[0][1] == prefix:
-        same = [i for i in all_ids if isinstance(i, str) and i[:8].lower() == prefix.lower()]
-        if len(same) == 1 and same[0].lower() == sid.lower():
-            return short[0][0], False
-    return None, bool(short) or bool(dropped)
+def find_jsonl(sid):
+    """精确名优先，否则文件名须且只能声明同一个完整 UUID。"""
+    escaped_id = glob.escape(sid)
+    hits = glob.glob(os.path.join(PROJECTS, "**", escaped_id + ".jsonl"), recursive=True)
+    if hits:
+        return (hits[0], False) if len(hits) == 1 else (None, True)
+    prefix = glob.escape(sid[:8])
+    candidates = glob.glob(os.path.join(PROJECTS, "**", prefix + "*.jsonl"), recursive=True)
+    declared = [
+        path for path in candidates
+        if {value.lower() for value in UUID_RE.findall(pathlib.Path(path).stem)} == {sid.lower()}
+    ]
+    if len(declared) == 1:
+        return declared[0], False
+    return None, bool(candidates)
 
 
-def read_evidence(sid, all_ids):
+def read_evidence(sid):
     """返回 (head, tail, found, parsed, usable, ambiguous)。
 
     usable 只在**用户消息**上成立（S3）：助手开场不构成"这件事为谁做"的证据。
     """
-    path, ambiguous = find_jsonl(sid, all_ids)
+    path, ambiguous = find_jsonl(sid)
     if ambiguous:
         return "", "", False, False, False, True
     if not path:
@@ -331,14 +327,14 @@ def read_evidence(sid, all_ids):
                     t = m.group(1)
                 t = re.sub(r"<system-reminder.*?</system-reminder>", "", t, flags=re.S).strip()
                 t = re.sub(r"^<[^>]+>", "", t).strip()
-                if not t:
+                if not clean(t):
                     continue
                 if not head and role == "user":
-                    head = t[:120].replace("\n", " ")
+                    head = lstrip_mark(t)[:120].replace("\n", " ")
                 tailq.append(t[:150].replace("\n", " "))
     except Exception:
         return "", "", True, False, False, False
-    return head, " / ".join(tailq)[:400], True, parsed, bool(head), False
+    return head, " / ".join(tailq)[:400], True, parsed, bool(clean(head)), False
 
 
 def row(sid, status, ymd=None, ar=False, old="", new=None, cat=None, reason=None,
@@ -349,16 +345,18 @@ def row(sid, status, ymd=None, ar=False, old="", new=None, cat=None, reason=None
             "evidence": evidence, "note": note}
 
 
-def plan_row(r, now_ms, ar_days, extra, all_ids):
+def plan_row(r, now_ms, ar_days, extra):
     sid, title, custom, status, transport, deleted, ms = r
     cur = (custom or title or "")
 
     # S7：字段类型前置校验，异常只隔离该条，不影响整批
     if not isinstance(sid, str) or not sid:
         return row(NULL_ID, "error", note=f"id 不是非空字符串：{sid!r}")
+    if any(value is not None and not isinstance(value, str) for value in (title, custom)):
+        return row(sid, "error", note="标题字段不是文本")
+    if deleted is not None and type(deleted) is not int:
+        return row(sid, "error", old=cur, note=f"deleted_at 类型异常：{deleted!r}")
     if deleted is not None and deleted != -1:
-        if not isinstance(deleted, int):
-            return row(sid, "error", old=cur, note=f"deleted_at 类型异常：{deleted!r}")
         if deleted <= 0:
             return row(sid, "error", old=cur, note=f"deleted_at 取值异常：{deleted!r}")
         return row(sid, "skip_deleted", old=cur, note="已删除")
@@ -375,7 +373,7 @@ def plan_row(r, now_ms, ar_days, extra, all_ids):
 
     ymd = ymd_of(ms)
     ar = bool(ar_days > 0 and age_days(ms, now_ms) > ar_days)
-    parsed = parse_strict(cur)
+    parsed = parse_strict(cur, datetime.datetime.fromtimestamp(now_ms / 1000, TZ_CN).date())
 
     if parsed:
         was_ar, was_ymd, cat, body = parsed
@@ -387,43 +385,57 @@ def plan_row(r, now_ms, ar_days, extra, all_ids):
         return row(sid, "refresh", ymd, ar, cur, new=new, cat=cat, note="仅重算前缀")
 
     if looks_formatted(cur):
-        why = "日期非法" if STRICT.match(lstrip_mark(cur)) else "缺段或类别非法"
-        return row(sid, "HOLD", ymd, ar, cur, note=f"形似已命名但{why}，需人工确认")
+        return row(sid, "HOLD", ymd, ar, cur, note="形似已命名但日期、格式或正文不合规，需人工确认")
 
-    head, tail, found, parsed_ok, usable, ambiguous = read_evidence(sid, all_ids)
+    head, tail, found, parsed_ok, usable, ambiguous = read_evidence(sid)
     if ambiguous:
         return row(sid, "HOLD", ymd, ar, cur, note="jsonl 归属不明（多个候选或属他人）")
     ev = "usable" if usable else "parsed" if parsed_ok else "found" if found else "missing"
     s_cat, reason, weak = suggest(cur, head, extra)
     return row(sid, "pending", ymd, ar, cur, cat=s_cat, reason=reason, weak=weak,
-               doubt=(s_cat is None or bool(weak)), head=head, tail=tail, evidence=ev,
+               doubt=(not usable or s_cat is None or bool(weak)), head=head, tail=tail, evidence=ev,
                note="" if usable else "证据不可用，不得据此命名（校验层会拒绝）")
 
 
-def build(con, ar_days, extra, limit=None):
+def build(con, ar_days, extra, limit=0, *, rows=None):
     now_ms = int(datetime.datetime.now(datetime.timezone.utc).timestamp() * 1000)
-    rows = fetch_rows(con)
-    all_ids = [r[0] for r in rows]
-    out, stat = [], {"total": len(rows), "unchanged": 0, "refresh": 0, "pending": 0,
-                     "HOLD": 0, "error": 0, "skip_cloud": 0, "skip_archived": 0,
-                     "skip_deleted": 0, "ambiguous": 0, "selected": 0, "ar": 0}
-    budget = 0
+    rows = fetch_rows(con) if rows is None else rows
+    stat = {"total": len(rows), "unchanged": 0, "refresh": 0, "pending": 0,
+            "HOLD": 0, "error": 0, "skip_cloud": 0, "skip_archived": 0,
+            "skip_deleted": 0, "ambiguous": 0, "selected": 0, "ar": 0,
+            "ar_eligible": 0, "evidence_insufficient": 0, "skipped_by_limit": 0}
+    pending, refresh, diagnostic = [], [], []
     for r in rows:
-        item = plan_row(r, now_ms, ar_days, extra, all_ids)
-        stat[item["status"]] = stat.get(item["status"], 0) + 1
+        item = plan_row(r, now_ms, ar_days, extra)
+        status = item["status"]
+        stat[status] += 1
         if item["ar"]:
             stat["ar"] += 1
-        if "归属不明" in (item["note"] or ""):
+        if item["ymd"] and status != "skip_cloud":
+            stat["ar_eligible"] += 1
+        if "归属不明" in item["note"]:
             stat["ambiguous"] += 1
-        if item["status"] in ("unchanged", "skip_deleted", "skip_archived"):
+        if status in ("unchanged", "skip_deleted", "skip_archived"):
             continue
-        if limit and item["status"] in VALIDATABLE and budget >= limit:
-            continue
-        if item["status"] in VALIDATABLE:
-            budget += 1
-            stat["selected"] += 1
-        out.append(item)
-    return out, stat
+        if status in VALIDATABLE:
+            item["last_activity_at"] = r[-1]
+            item["ar_days"] = ar_days
+        if status == "pending" and item["evidence"] == "usable":
+            pending.append(item)
+        elif status == "refresh":
+            refresh.append(item)
+        else:
+            if status == "pending":
+                stat["evidence_insufficient"] += 1
+            diagnostic.append(item)
+    def by_activity(item):
+        return (-item["last_activity_at"], item["id"])
+    selected = sorted(pending, key=by_activity) + sorted(refresh, key=by_activity)
+    if limit:
+        stat["skipped_by_limit"] = max(0, len(selected) - limit)
+        selected = selected[:limit]
+    stat["selected"] = len(selected)
+    return selected + diagnostic, stat
 
 
 # ---------- 输入装载（S8） ----------
@@ -436,7 +448,7 @@ def load_json_file(path, what):
         sys.exit(f"{what}不存在：{path}")
     except json.JSONDecodeError as e:
         sys.exit(f"{what}不是合法 JSON：{e}")
-    except OSError as e:
+    except (OSError, UnicodeError) as e:
         sys.exit(f"{what}无法读取：{e}")
 
 
@@ -460,98 +472,94 @@ def load_decisions(path):
 
 def load_batch(path):
     payload = load_json_file(path, "预览批次文件")
-    if isinstance(payload, dict):
-        items = payload.get("items")
-        if not isinstance(items, list):
-            sys.exit('预览批次文件格式不对：应为 --json 的数组输出，或 {"items": [...]}')
-    elif isinstance(payload, list):
-        items = payload
-    else:
-        sys.exit(f"预览批次文件顶层类型错误：{type(payload).__name__}")
-    return [x for x in items if isinstance(x, dict)]
+    items = payload.get("items") if isinstance(payload, dict) else payload
+    if not isinstance(items, list):
+        sys.exit('预览批次文件格式不对：应为 --json 的数组输出，或 {"items": [...]}')
+    by_id = {}
+    for index, item in enumerate(items, 1):
+        if not isinstance(item, dict) or not isinstance(item.get("status"), str):
+            sys.exit(f"预览批次第 {index} 条格式错误，请重新预览。")
+        if item["status"] not in CONTRACT:
+            sys.exit(f"预览批次第 {index} 条状态未知，请重新预览。")
+        if item["status"] not in VALIDATABLE:
+            continue
+        sid = item.get("id")
+        if (not isinstance(sid, str) or not sid
+                or any(not isinstance(item.get(k), str)
+                       for k in ("old_title", "ymd", "evidence", "head", "tail"))
+                or type(item.get("ar")) is not bool
+                or any(type(item.get(k)) is not int for k in ("last_activity_at", "ar_days"))):
+            sys.exit(f"预览批次第 {index} 条缺少字段或字段类型错误，请用当前版本重新预览。")
+        if sid in by_id:
+            sys.exit(f"预览批次第 {index} 条 ID 重复，请重新预览。")
+        by_id[sid] = item
+    return by_id
 
 
-# ---------- 校验层 ----------
+def decision_error(before, current, decision):
+    if not before:
+        return "不在预览批次内（超出 --limit、预览后新建、或批次文件不匹配）"
+    if not current:
+        return "当前已不属于可写项，请重新预览"
+    if before["old_title"] != current["old_title"]:
+        return "原标题在预览之后发生变化，请重新预览"
+    if any(before[key] != current[key] for key in ("status", "ymd", "ar", "ar_days")):
+        return "状态、日期或 AR 参数在预览之后变化，请重新预览"
+    if before["evidence"] != current["evidence"]:
+        return "证据状态在预览之后变化，请重新预览"
+    if current["status"] == "pending":
+        if current["evidence"] != "usable":
+            return f"证据不足（evidence={current['evidence']}），不得凭标题命名"
+        if any(before[key] != current[key] for key in ("head", "tail", "last_activity_at")):
+            return "首尾证据或活跃时间在预览之后变化，请重新预览"
 
-def validate_decisions(con, decisions, batch, ar_days, extra):
-    """决策与预览批次必须对齐（S1），并对重复提交与证据不足设硬门槛（S2/S3）。"""
-    out, _ = build(con, ar_days, extra)
+    title, cat = decision.get("title"), decision.get("category")
+    if not isinstance(title, str):
+        return f"title 必须是字符串，当前是 {type(title).__name__}"
+    if cat not in CATEGORIES:
+        return f"类别非法：{cat!r}"
+    if len(title) > MAX_TITLE:
+        return f"标题超长：{len(title)} > {MAX_TITLE}"
+    if current["status"] == "refresh":
+        if title != current["new_title"] or cat != current["suggested_category"]:
+            return "已定稿项只能改前缀，类别与正文须逐字原样"
+        return None
+    if title != title.strip() or title[:1] in ("\u200b", "\ufeff") or title[-1:] in ("\u200b", "\ufeff"):
+        return "标题首尾含空白或零宽字符"
+    p = parse_strict(title)
+    if not p:
+        return "标题结构不合规，须为合法日期、类别与非空单行正文"
+    was_ar, ymd, pcat, _ = p
+    if pcat != cat:
+        return "标题类别与 category 字段不一致"
+    if ymd != current["ymd"] or was_ar != current["ar"]:
+        return "日期或 AR 与当前候选不符"
+    return None
+
+
+def validate_decisions(con, decisions, batch, ar_days, extra, *, rows=None):
+    out, _ = build(con, ar_days, extra, rows=rows)
     by_id = {x["id"]: x for x in out if x["status"] in VALIDATABLE}
-    batch_by_id = {x["id"]: x for x in batch
-                   if isinstance(x.get("id"), str) and x.get("status") in VALIDATABLE}
     counts = Counter(d.get("id") for d in decisions if isinstance(d.get("id"), str))
-
-    writable, rejected = [], []
-    dups = {k for k, c in counts.items() if c > 1}
-    for sid in sorted(dups):          # 重复提交：整组拒绝，只报一次
-        rejected.append({"id": sid,
-                         "reason": f"重复提交同一 id（{counts[sid]} 次），本组全部拒绝"})
+    writable, rejected, duplicates = [], [], set()
     for d in decisions:
         sid = d.get("id")
         if not isinstance(sid, str) or not sid:
             rejected.append({"id": NULL_ID, "reason": "缺少 id 或 id 不是非空字符串"})
             continue
-        if sid in dups:
-            continue
-        b = batch_by_id.get(sid)
-        if not b:
-            rejected.append({"id": sid,
-                             "reason": "不在预览批次内（超出 --limit、预览后新建、或批次文件不匹配）"})
+        if counts[sid] > 1:
+            if sid not in duplicates:
+                rejected.append({"id": sid, "reason": f"重复提交同一 id（{counts[sid]} 次），本组全部拒绝"})
+                duplicates.add(sid)
             continue
         item = by_id.get(sid)
-        if not item:
-            rejected.append({"id": sid, "reason": "不属于本批次可写项"})
-            continue
-        if b.get("old_title") != item["old_title"]:
-            rejected.append({"id": sid, "reason": "原标题在预览之后发生变化，请重新预览"})
-            continue
-        if b.get("ymd") != item["ymd"] or bool(b.get("ar")) != bool(item["ar"]):
-            rejected.append({"id": sid, "reason": "日期或 AR 在预览之后变化，请重新预览"})
-            continue
-        if b.get("evidence") != item["evidence"]:
-            rejected.append({"id": sid, "reason": "证据状态在预览之后变化，请重新预览"})
-            continue
-        if item["status"] == "pending" and item["evidence"] != "usable":
-            rejected.append({"id": sid,
-                             "reason": f"证据不足（evidence={item['evidence']}），不得凭标题命名"})
-            continue
-
-        title = d.get("title")
-        if not isinstance(title, str):
-            rejected.append({"id": sid,
-                             "reason": f"title 必须是字符串，当前是 {type(title).__name__}"})
-            continue
-        if title != title.strip() or title[:1] in ("\u200b", "\ufeff") \
-                or title[-1:] in ("\u200b", "\ufeff"):
-            rejected.append({"id": sid, "reason": "标题首尾含空白或零宽字符"})
-            continue
-        cat = d.get("category")
-        if cat not in CATEGORIES:
-            rejected.append({"id": sid, "reason": f"类别非法：{cat!r}"})
-            continue
-        p = parse_strict(title)
-        if not p:
-            rejected.append({"id": sid, "reason": "标题结构不合规（AR?｜日期｜类别｜正文，日期须合法）"})
-            continue
-        was_ar, ymd, pcat, body = p
-        if pcat != cat:
-            rejected.append({"id": sid, "reason": "标题类别与 category 字段不一致"})
-            continue
-        if ymd != item["ymd"] or was_ar != item["ar"]:
-            rejected.append({"id": sid, "reason": "日期或 AR 与数据库不符（应为 "
-                                                   f"{item['ymd']}{'/AR' if item['ar'] else ''}）"})
-            continue
-        if len(title) > MAX_TITLE:
-            rejected.append({"id": sid, "reason": f"标题超长：{len(title)} > {MAX_TITLE}"})
-            continue
-        if item["status"] == "refresh":
-            _, _, cat_p, body_p = parse_strict(item["old_title"])
-            if (cat_p, body_p) != (pcat, body):
-                rejected.append({"id": sid, "reason": "已定稿项只能改前缀，类别与正文须逐字原样"})
-                continue
-        writable.append({"id": sid, "title": title, "status": item["status"]})
+        reason = decision_error(batch.get(sid), item, d)
+        if reason:
+            rejected.append({"id": sid, "reason": reason})
+        else:
+            writable.append({"id": sid, "title": d["title"], "status": item["status"]})
     return {"writable": writable, "rejected": rejected,
-            "batch_size": len(batch_by_id), "decision_count": len(decisions),
+            "batch_size": len(batch), "decision_count": len(decisions),
             "writable_count": len(writable)}
 
 
@@ -564,127 +572,182 @@ def prune_backups(keep):
     for f in files[:-keep]:
         try:
             os.remove(f)
-        except Exception:
-            pass
+        except OSError as e:
+            print(f"[WARN] 无法删除旧快照：{e}", file=sys.stderr)
 
 
-def write_backup(out, stat, ar_days, keep, out_dir=None):
-    todo = [r for r in out if r["status"] in VALIDATABLE]
-    if not todo:
+def write_backup(writable, rows, ar_days, keep, out_dir=None):
+    if not writable:
         return None
     d = out_dir or os.path.join(SKILL_ROOT, "backups")
-    try:
-        os.makedirs(d, exist_ok=True)
-    except Exception as e:
-        raise RuntimeError(f"快照目录不可写：{d}（{e}）")
+    os.makedirs(d, exist_ok=True)
+    originals = {r[0]: (r[1], r[2]) for r in rows}
+    items = []
+    for item in writable:
+        title, custom_title = originals[item["id"]]
+        items.append({"id": item["id"], "status": item["status"],
+                      "title": title, "custom_title": custom_title})
+    payload = {"created_at": datetime.datetime.now().isoformat(timespec="seconds"),
+               "ar_days": ar_days, "total_scanned": len(rows), "count": len(items),
+               "kind": "校验通过项的原值快照", "items": items}
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     for i in range(100):
         path = os.path.join(d, f"backup-{stamp}-{i:02d}.json")
         try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            break
+            out = open(path, "x", encoding="utf-8")
         except FileExistsError:
             continue
-    else:
-        raise RuntimeError("快照文件连续重名，未写入")
-    payload = {"created_at": datetime.datetime.now().isoformat(timespec="seconds"),
-               "ar_days": ar_days, "total_scanned": stat["total"], "count": len(todo),
-               "kind": "原值快照（写入前留痕，不提供自动回滚）",
-               "items": [{"id": r["id"], "status": r["status"], "title": r["old_title"]}
-                         for r in todo]}
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=1)
-    if out_dir is None:
-        prune_backups(keep)
-    return path
+        complete = False
+        try:
+            with out:
+                json.dump(payload, out, ensure_ascii=False, indent=1)
+            complete = True
+        finally:
+            if not complete:
+                try:
+                    os.remove(path)
+                except OSError:
+                    print("[WARN] 未能清理不完整的快照。", file=sys.stderr)
+        if out_dir is None:
+            prune_backups(keep)
+        return path
+    raise OSError("快照文件连续重名，未写入")
 
 
 # ---------- 体检 ----------
 
-def doctor(con, ar_days, extra, cfg):
-    out, st = build(con, ar_days, extra)
+def doctor(con, cfg):
+    _, st = build(con, cfg["ar_days"], cfg["keywords"], cfg["limit"])
     print(f"数据库：{DB_PATH}")
     print(f"配置文件：{CONFIG_PATH if os.path.exists(CONFIG_PATH) else '（未创建，使用默认值）'}")
-    if cfg.get("first_run"):
-        print("[FIRST_RUN] 首次运行：参数确认后写入 config.json 并置 first_run=false。")
-    print(f"生效参数：ar_days={ar_days} backup={cfg['backup']} backup_keep={cfg['backup_keep']}")
+    print(f"生效参数：ar_days={cfg['ar_days']} backup={cfg['backup']} "
+          f"backup_keep={cfg['backup_keep']} limit={cfg['limit']}")
     print(f"扫描 {st['total']} 条：不变 {st['unchanged']}｜待命名 {st['pending']}｜"
           f"重算前缀 {st['refresh']}｜HOLD {st['HOLD']}｜异常 {st['error']}｜"
           f"cloud {st['skip_cloud']}｜已归档 {st['skip_archived']}｜已删除 {st['skip_deleted']}")
+    print(f"本批可提交校验：{st['selected']}｜限量外：{st['skipped_by_limit']}")
     if st["pending"]:
-        n = sum(1 for x in out if x["status"] == "pending" and x["evidence"] == "usable")
-        print(f"待命名中证据可用：{n}/{st['pending']}（其余不可命名，需人工确认）")
-    total_live = st["total"] - st["skip_deleted"] - st["skip_archived"]
-    if total_live:
-        print(f"AR 标记：{st['ar']}/{total_live}（阈值 {ar_days} 天；占比过高可调 --ar-days）")
-    for k, msg in (("ambiguous", "条 jsonl 归属不明，已置 HOLD"),
-                   ("error", "条字段异常，已置 error（不进入写入）"),
-                   ("HOLD", "条形似已命名但不合规，已置 HOLD（不自动改写）")):
-        if st[k]:
-            print(f"[WARN] {st[k]} {msg}")
-    if not st["pending"] and not st["refresh"]:
-        print("建议：没有需要改动的会话。")
+        print(f"待命名中证据不足：{st['evidence_insufficient']}/{st['pending']}")
+    if st["ar_eligible"]:
+        print(f"本地 AR 标记：{st['ar']}/{st['ar_eligible']}（阈值 {cfg['ar_days']} 天）")
+        if st["ar"] * 2 > st["ar_eligible"]:
+            print("[WARN] AR 占比超过一半，可按需调高 --ar-days。")
+    if st["ambiguous"]:
+        print(f"[WARN] {st['ambiguous']} 条 JSONL 归属不明，已置 HOLD。")
+    if not st["selected"]:
+        print("本批没有可提交校验的会话。")
+
+    full = short = other = 0
+    for path in glob.iglob(os.path.join(PROJECTS, "**", "*.jsonl"), recursive=True):
+        if not os.path.isfile(path):
+            continue
+        stem = pathlib.Path(path).stem
+        if UUID_RE.fullmatch(stem):
+            full += 1
+        elif SHORT_UUID_RE.fullmatch(stem):
+            short += 1
+        else:
+            other += 1
+    print(f"JSONL 命名：完整 UUID {full}｜前 8 位短名 {short}｜其他 {other}")
+    if short:
+        print("[WARN] 短名文件不会被采用，请确认 WorkBuddy 的文件命名规则。")
+
+
+def output_json(data, path):
+    if path is None:
+        print(json.dumps(data, ensure_ascii=False, indent=1))
+        return
+    try:
+        with open(path, "x", encoding="utf-8") as out:
+            json.dump(data, out, ensure_ascii=False, indent=1)
+            out.write("\n")
+    except OSError as e:
+        sys.exit(f"无法创建 JSON 输出文件，请检查目录或换一个未使用的文件名：{e}")
+    if isinstance(data, list):
+        count = f"{len(data)} 条"
+    else:
+        count = f"可写 {data['writable_count']} 条｜拒绝 {len(data['rejected'])} 条"
+    print(f"已写入 {os.path.abspath(path)}（{count}）", file=sys.stderr)
 
 
 def main():
     ap = argparse.ArgumentParser(description="conversation-tidy 候选生成与写入校验")
-    ap.add_argument("--init-config", action="store_true")
-    ap.add_argument("--reset-config", action="store_true")
-    ap.add_argument("--json", action="store_true")
-    ap.add_argument("--doctor", action="store_true")
-    ap.add_argument("--validate", metavar="DECISIONS_JSON", default=None)
-    ap.add_argument("--batch", metavar="PREVIEW_JSON", default=None,
-                    help="预览批次文件（--json 的输出）；--validate 必填")
-    ap.add_argument("--limit", type=int, default=None)
-    ap.add_argument("--ar-days", type=int, default=None)
-    ap.add_argument("--backup", dest="backup", action="store_true", default=None)
-    ap.add_argument("--no-backup", dest="backup", action="store_false")
-    ap.add_argument("--backup-dir", default=None)
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--init-config", action="store_true")
+    mode.add_argument("--reset-config", action="store_true")
+    mode.add_argument("--json", action="store_true")
+    mode.add_argument("--doctor", action="store_true")
+    mode.add_argument("--validate", metavar="DECISIONS_JSON")
+    ap.add_argument("--batch", metavar="PREVIEW_JSON", help="--validate 必填")
+    ap.add_argument("--output", metavar="JSON_FILE", help="将预览或校验结果写入新的 UTF-8 文件")
+    ap.add_argument("--limit", type=int)
+    ap.add_argument("--ar-days", type=int)
+    backup_mode = ap.add_mutually_exclusive_group()
+    backup_mode.add_argument("--backup", dest="backup", action="store_true", default=None)
+    backup_mode.add_argument("--no-backup", dest="backup", action="store_false")
+    ap.add_argument("--backup-dir")
     ap.add_argument("--immutable-snapshot", action="store_true",
-                    help="显式以 immutable 模式读已稳定的快照（可能读到旧状态，不得用于写入判定）")
+                    help="仅供 --doctor 读取已确认稳定的快照")
     args = ap.parse_args()
+
+    if args.immutable_snapshot and not args.doctor:
+        ap.error("--immutable-snapshot 仅可与 --doctor 一起使用，不能生成或校验写入批次。")
+    if args.validate and not args.batch:
+        ap.error("--validate 需要同时提供 --batch <预览JSON>。")
+    if args.output is not None and not (args.json or args.validate):
+        ap.error("--output 仅可用于 --json 或 --validate。")
+    if args.batch and not args.validate:
+        ap.error("--batch 仅可用于 --validate。")
+    if args.validate and args.limit is not None:
+        ap.error("--limit 只用于生成预览；校验以 --batch 中实际选中的会话为准。")
+    if not args.validate and (args.backup or args.backup_dir is not None):
+        ap.error("--backup 和 --backup-dir 仅用于 --validate。")
+    for key in ("limit", "ar_days"):
+        value = getattr(args, key)
+        if value is not None and value < 0:
+            ap.error(f"--{key.replace('_', '-')} 必须是非负整数。")
 
     if args.init_config or args.reset_config:
         write_default_config(reset=args.reset_config)
         return
 
     cfg = load_config()
-    ar_days = args.ar_days if args.ar_days is not None else int(cfg["ar_days"])
-    backup = args.backup if args.backup is not None else bool(cfg["backup"])
-    limit = args.limit if args.limit is not None else int(cfg["limit"])
-
-    con = connect(immutable=args.immutable_snapshot)
-    if args.doctor:
-        doctor(con, ar_days, cfg["keywords"], cfg)
-        return
+    for key in ("limit", "ar_days", "backup"):
+        value = getattr(args, key)
+        if value is not None:
+            cfg[key] = value
+    if cfg["first_run"]:
+        print("[FIRST_RUN] 首次运行：确认参数后写入 config.json 并置 first_run=false。", file=sys.stderr)
 
     if args.validate:
-        if not args.batch:
-            sys.exit("--validate 需要同时提供 --batch <预览JSON>。\n"
-                     "做法：先 `--json > preview.json`，再 "
-                     "`--validate decisions.json --batch preview.json`。\n"
-                     "没有批次文件就无法证明要写的是你审过的那一批。")
         decisions = load_decisions(args.validate)
         batch = load_batch(args.batch)
         if not decisions:
             print("决策文件里 0 条决策，无需写入。", file=sys.stderr)
-        res = validate_decisions(con, decisions, batch, ar_days, cfg["keywords"])
-        print(json.dumps(res, ensure_ascii=False, indent=1))
-        if res["rejected"]:
-            print(f"[WARN] {len(res['rejected'])} 条被拒绝", file=sys.stderr)
-        return
 
-    out, st = build(con, ar_days, cfg["keywords"], limit)
-    if backup:
-        try:
-            p = write_backup(out, st, ar_days, int(cfg["backup_keep"]), args.backup_dir)
-            if p:
-                print(f"已生成原值快照：{p}", file=sys.stderr)
-        except RuntimeError as e:
-            sys.exit(f"[ERROR] {e}")
+    with closing(connect(immutable=args.immutable_snapshot)) as con:
+        if args.doctor:
+            doctor(con, cfg)
+            return
+        if args.validate:
+            rows = fetch_rows(con)
+            res = validate_decisions(con, decisions, batch, cfg["ar_days"], cfg["keywords"], rows=rows)
+            if cfg["backup"]:
+                try:
+                    path = write_backup(res["writable"], rows, cfg["ar_days"],
+                                        cfg["backup_keep"], args.backup_dir)
+                except (OSError, ValueError) as e:
+                    sys.exit(f"[ERROR] 原值快照写入失败，未输出可写清单：{e}")
+                if path:
+                    print(f"已生成原值快照：{path}", file=sys.stderr)
+            output_json(res, args.output)
+            if res["rejected"]:
+                print(f"[WARN] {len(res['rejected'])} 条被拒绝", file=sys.stderr)
+            return
+        out, st = build(con, cfg["ar_days"], cfg["keywords"], cfg["limit"])
 
     if args.json:
-        print(json.dumps(out, ensure_ascii=False, indent=1))
+        output_json(out, args.output)
     else:
         for r in out:
             if r["status"] == "pending":
@@ -695,8 +758,8 @@ def main():
             else:
                 print(f"{r['status'].upper()} {r['note']}｜{r['old_title'][:40]}")
     print(f"--- 扫描 {st['total']}；待命名 {st['pending']}；重算前缀 {st['refresh']}；"
-          f"不变 {st['unchanged']}；HOLD {st['HOLD']}；异常 {st['error']}；"
-          f"cloud {st['skip_cloud']} ---", file=sys.stderr)
+          f"不变 {st['unchanged']}；HOLD {st['HOLD']}；异常 {st['error']}；cloud {st['skip_cloud']}；"
+          f"选中 {st['selected']}；限量外 {st['skipped_by_limit']} ---", file=sys.stderr)
 
 
 if __name__ == "__main__":

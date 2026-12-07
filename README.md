@@ -41,11 +41,11 @@ AR｜260807｜工作｜某项目现场核查-访谈
 
 - **只读数据库**：清单从 `workbuddy.db` 以只读模式读取，不写数据库
 - **写入走官方接口**：标题修改全部通过 WorkBuddy 内置的 `workbuddy_app_set_conversation_title`，不直接改库
-- **批量高效**：脚本一次算出全部候选，LLM 只审有争议的，其余并发写入。百条量级一分钟内完成
+- **批量校验**：脚本生成候选，Agent 复核新命名，只按当前校验通过的清单调用官方接口
 - **首尾取证**：判断类别时读会话的首条用户消息 + 末 3 条消息，避免"只看开头"的误判
-- **幂等且防漂移**：标题自带命名日期。命名后没有新对话的会话，下次运行**连内容都不读**，直接跳过；只有会话又被聊过，才重算日期前缀——类别与内容永久冻结，不会被模型反复"微调"
+- **幂等且防漂移**：活跃日和 AR 状态一致时跳过。前缀需要更新时保留原类别和正文
 - **可回溯**：写入前自动导出旧标题快照，出问题能查
-- **可配置**：归档阈值、快照开关、自定义词表都放在 `config.json`；`--reset-config` 一键恢复出厂值
+- **可配置**：归档阈值、快照开关和提示词放在 `config.json`，可用 `--reset-config` 恢复该文件的默认值
 - **零依赖**：只用 Python 3.9+ 标准库
 
 ---
@@ -57,7 +57,7 @@ AR｜260807｜工作｜某项目现场核查-访谈
 - 已安装 WorkBuddy，且至少运行过一次（生成 `~/.workbuddy/workbuddy.db`）
 - Python 3.9 或更高版本
 
-> Windows 用户：下文命令中的 `python3` 请替换为 `python`。
+> 下文以 `python` 为例。如果本机的命令名是 `python3`，用它替换。
 
 ### 步骤
 
@@ -75,33 +75,25 @@ AR｜260807｜工作｜某项目现场核查-访谈
 
 ## 快速开始
 
-**第一次用，先体检，再试跑，最后才全量。** 不要一上来就改几百条。
+在 WorkBuddy 中说「整理会话标题，先试跑 10 条」。Agent 会根据 [SKILL.md](SKILL.md) 生成预览、拟定新标题并校验，然后用官方接口写入通过项。首次运行会先确认归档和快照设置。
+
+维护时可在 Skill 根目录执行：
 
 ```bash
-cd ~/.workbuddy/skills/conversation-tidy
-
-# 1. 生成配置文件
-python3 scripts/prepare_titles.py --init-config
-
-# 2. 体检：检查库路径、字段、数据可读性，不改任何东西
-python3 scripts/prepare_titles.py --doctor
-
-# 3. 试跑 10 条，看看分类合不合理
-python3 scripts/prepare_titles.py --limit 10
-
-# 4. 确认没问题后再全量
-python3 scripts/prepare_titles.py --json --no-backup > preview.json
+python scripts/prepare_titles.py --init-config
+python scripts/prepare_titles.py --doctor
+python scripts/prepare_titles.py --json --limit 10 --output "<临时目录>/preview.json"
 ```
 
-第 4 步输出 JSON 给 Agent 消费（**必须存成文件**，后面校验要用它绑定批次）；如果你只想人眼看，去掉 `--json`。
+`--output` 直接创建 UTF-8 文件，适用于 PowerShell。PowerShell 中如需设置数据目录，可用 `$env:WORKBUDDY_HOME = Join-Path $HOME '.workbuddy'`，或将表达式换成实际目录。将示例中的 `<临时目录>` 替换成本次任务的实际临时目录，Windows 可用 `$env:TEMP` 下的独立目录。
 
-Agent 拿到候选后写决策文件，再连同预览一起校验：
+Agent 在同一临时目录生成决策文件后，使用同一份预览校验：
 
 ```bash
-python3 scripts/prepare_titles.py --validate decisions.json --batch preview.json
+python scripts/prepare_titles.py --validate "<临时目录>/decisions.json" --batch "<临时目录>/preview.json" --output "<临时目录>/verdict.json"
 ```
 
-`--batch` 必填。它保证写入的正是你审过的那一批：预览之后被手改、又有新对话、或超出 `--limit` 的条目，都会被拒绝。
+终端命令只提供预览和可写清单。实际改名由 WorkBuddy 内的 Agent 调用官方接口。预览中仅选部分会话时，决策只填写所选 ID。用 `--limit 0` 生成全量预览。待命名会话的标题、活动时间或首尾证据发生变化后，需要重新预览并判断。
 
 ---
 
@@ -145,7 +137,7 @@ python3 scripts/prepare_titles.py --validate decisions.json --batch preview.json
 
 ### 自定义分类词表
 
-内置词表只认通用行业词。你自己的项目代号、公司简称，写进 `keywords`：
+项目代号和公司简称可放进 `keywords` 作为 Agent 的分类提示：
 
 ```json
 {
@@ -192,10 +184,11 @@ python3 scripts/prepare_titles.py --validate decisions.json --batch preview.json
 ## 已知限制
 
 - 依赖 WorkBuddy 的内部表结构（`sessions` 表），版本大改可能失效——只会失效，不会损坏数据
-- 会话记录（`projects/*.jsonl`）找不到时，分类退化为只凭标题判断，准确性下降
-- 判断"主要内容"需要读会话正文，涉及隐私：脚本本地读取，不上传任何数据
+- 会话记录缺失、归属不明或无可见的用户正文时，暂停新命名。仅有短 ID 的文件也会暂缓
+- 脚本本地读取证据，预览包含原标题及首尾片段，会由 Agent 消费。预览和决策文件都应留在本次任务的临时目录
 - `待定` 类需要 Agent 人工复核，不能全自动
-- `.gitignore` 只对 git 生效：如果你**手动压缩**目录分发，`config.json`（含个人项目名）会被打进去。要么用仓库自带的打包命令，要么压缩前手动删掉它
+- 活库读取失败时先检查 WorkBuddy 与 WAL 权限。`--doctor --immutable-snapshot` 只用于已确认静止的数据库快照
+- 从源码根目录运行 `python scripts/pack.py`，生成 `dist/conversation-tidy-<版本>.zip` 并校验条目。运行包仅包含 `SKILL.md`、`README.md`、`LICENSE`、`.gitignore`、`config.example.json` 和 `scripts/prepare_titles.py`。个人配置、快照、运行 JSON、测试、Git 元数据和打包工具留在包外
 
 ---
 
@@ -206,7 +199,7 @@ python3 scripts/prepare_titles.py --validate decisions.json --batch preview.json
 | 你这一周做了什么 | 下次运行的结果 |
 | :--- | :--- |
 | 只开新会话，没碰旧会话 | 旧会话**全部跳过**，不读内容、不重新生成 |
-| 在某个旧会话里继续聊 | 只把日期前缀换成新的，类别和内容一个字不动 |
+| 旧会话的活跃日变了 | 只把日期前缀换成新的，类别和内容一个字不动 |
 | 什么都没做，但有会话自然老化超过阈值 | 只补一个 `AR｜` 前缀 |
 | 新建的会话 | 走完整命名流程 |
 
