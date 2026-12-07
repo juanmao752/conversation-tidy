@@ -8,11 +8,19 @@ conversation-tidy 批量预生成标题候选。
 本脚本不写数据库。所有标题写入必须由调用方走官方重命名接口。
 
 用法：
-  python scripts/prepare_titles.py --init-config   # 生成 config.json 模板
-  python scripts/prepare_titles.py --doctor        # 运行前健康检查，不改任何东西
-  python scripts/prepare_titles.py --limit 10      # 只处理前 10 条（覆盖 config）
-  python scripts/prepare_titles.py                 # 按 config.json 运行
-  python scripts/prepare_titles.py --json          # 机器可读（stdout 纯 JSON，诊断走 stderr）
+  python scripts/prepare_titles.py --init-config    # 生成 config.json 模板
+  python scripts/prepare_titles.py --reset-config   # 用内置默认值覆盖 config.json
+  python scripts/prepare_titles.py --doctor         # 运行前健康检查，不改任何东西
+  python scripts/prepare_titles.py --limit 10       # 只写前 10 条（覆盖 config）
+  python scripts/prepare_titles.py                  # 按 config.json 运行
+  python scripts/prepare_titles.py --json           # 机器可读（stdout 纯 JSON，诊断走 stderr）
+
+幂等与防漂移：
+  标题本身携带命名时的活跃日期，是判断「是否需要重新处理」的唯一依据。
+  - 日期与当前活跃日一致、AR 状态一致 → 跳过（不读内容、不重新生成）
+  - 日期一致但 AR 该补/该去 → 只重写前缀
+  - 日期不一致（会话又有新对话）→ 只换日期前缀，类别与内容保持不变
+  原则：内容一旦定稿即冻结，后续只动前缀，避免标题反复微调。
 
 配置优先级：命令行参数 > config.json > 内置默认值。
 注意：Windows 下用 `python` 而非 `python3`。
@@ -58,7 +66,16 @@ PERSONAL_KW = ["保险", "面试", "求职", "简历", "生活", "工资", "健�
 STUDY_KW = ["学习", "笔记", "课程", "框架", "资料目录", "教程", "知识", "科普", "读书"]
 
 FALLBACK_CATEGORY = "待定"
-IDEMPOTENT_RE = re.compile(r"^(AR｜)?\d{6}｜")
+# 已命名标题的形状：(可选 AR｜) + 6 位日期 + ｜  + 其余（类别｜内容）
+FORMATTED_RE = re.compile(r"^(AR｜)?(\d{6})｜(.+)$")
+
+
+def parse_formatted(t):
+    """解析已命名标题，返回 (是否 AR, 日期, 其余部分) 或 None。"""
+    m = FORMATTED_RE.match(t or "")
+    if not m:
+        return None
+    return bool(m.group(1)), m.group(2), m.group(3)
 
 
 def load_config():
@@ -94,15 +111,40 @@ def load_config():
     return cfg
 
 
-def write_default_config():
-    """生成 config.json（若不存在）。已存在则提示不覆盖。"""
-    if os.path.exists(CONFIG_PATH):
+def unknown_config_keys():
+    """config.json 里不属于内置 schema 的键（版本升级后已废弃或写错），供 doctor 提示。"""
+    if not os.path.exists(CONFIG_PATH):
+        return []
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return []
+        return sorted(k for k in data if k not in DEFAULT_CONFIG)
+    except Exception:
+        return []
+
+
+def write_default_config(reset=False):
+    """生成 config.json；已存在时默认不覆盖，reset=True 则用内置默认值覆盖。"""
+    if os.path.exists(CONFIG_PATH) and not reset:
         print(f"config.json 已存在：{CONFIG_PATH}（未覆盖）")
+        print("如需恢复内置默认值，用 --reset-config（会覆盖当前个人配置）。")
         return
+    if reset and os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, encoding="utf-8") as f:
+                old = json.load(f)
+        except Exception:
+            old = {}
+        for k in DEFAULT_CONFIG:
+            if k in old and old[k] != DEFAULT_CONFIG[k]:
+                print(f"覆盖：{k} = {json.dumps(old[k], ensure_ascii=False)} -> "
+                      f"{json.dumps(DEFAULT_CONFIG[k], ensure_ascii=False)}")
     cfg = {k: (dict(v) if isinstance(v, dict) else v) for k, v in DEFAULT_CONFIG.items()}
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
-    print(f"已生成配置模板：{CONFIG_PATH}")
+    print(f"已{'重置' if reset else '生成'}配置：{CONFIG_PATH}")
     print("可直接编辑该文件调整参数；首次运行前请先跑 --doctor 和 --limit 10。")
 
 
@@ -217,24 +259,50 @@ def fetch_rows(con, ar_days):
     return con.execute(q).fetchall()
 
 
+def skip_row(rid, ymd, over, title):
+    return {"id": rid, "status": "skip_cloud", "ymd": ymd, "ar": bool(over),
+            "category": None, "doubt": False, "old_title": title,
+            "new_title": None, "head": "", "tail": ""}
+
+
 def build(con, ar_days, pos_kw, limit=None):
+    """产出三类条目：pending（需完整判断）/ refresh（仅重算前缀）/ skip_cloud。"""
     rows = fetch_rows(con, ar_days)
-    out, stat = [], {"total_rows": len(rows), "skip_cloud": 0, "idempotent": 0,
-                     "missing_jsonl": 0, "empty_head": 0, "empty_tail": 0}
-    pending = 0
+    out, stat = [], {"total_rows": len(rows), "skip_cloud": 0, "unchanged": 0,
+                     "refresh": 0, "missing_jsonl": 0, "empty_head": 0, "empty_tail": 0}
+    writes = 0
     for rid, title, custom, ymd, over, transport in rows:
-        if IDEMPOTENT_RE.match(custom or title or ""):
-            stat["idempotent"] += 1
+        cur = custom or title or ""
+        over = bool(over)
+        parsed = parse_formatted(cur)
+        if parsed:
+            was_ar, was_ymd, rest = parsed
+            if was_ymd == ymd and was_ar == over:
+                # 命名后无新对话、AR 状态也未变：整体跳过，不读内容、不重新生成
+                stat["unchanged"] += 1
+                continue
+            if transport == "cloud":
+                stat["skip_cloud"] += 1
+                out.append(skip_row(rid, ymd, over, cur))
+                continue
+            if limit and writes >= limit:
+                continue
+            writes += 1
+            stat["refresh"] += 1
+            # 只重写前缀：日期 / AR 可能变，类别与内容原样保留
+            out.append({"id": rid, "status": "refresh", "ymd": ymd, "ar": over,
+                        "category": rest.split("｜", 1)[0], "doubt": False,
+                        "old_title": cur,
+                        "new_title": ("AR｜" if over else "") + ymd + "｜" + rest,
+                        "head": "", "tail": ""})
             continue
         if transport == "cloud":
             stat["skip_cloud"] += 1
-            out.append({"id": rid, "status": "skip_cloud", "ymd": ymd, "ar": bool(over),
-                        "category": None, "doubt": False,
-                        "old_title": title, "new_title": None, "head": "", "tail": ""})
+            out.append(skip_row(rid, ymd, over, cur))
             continue
-        if limit and pending >= limit:
+        if limit and writes >= limit:
             continue
-        pending += 1
+        writes += 1
         head, tail, found = read_head_tail(rid)
         if not found:
             stat["missing_jsonl"] += 1
@@ -242,12 +310,14 @@ def build(con, ar_days, pos_kw, limit=None):
             stat["empty_head"] += 1
         if not tail:
             stat["empty_tail"] += 1
-        cat, doubt = classify(head + " " + title, title, pos_kw)
-        prefix = "AR｜" if over else ""
-        out.append({"id": rid, "status": "pending", "ymd": ymd, "ar": bool(over),
-                    "category": cat, "doubt": doubt, "old_title": title,
-                    "new_title": f"{prefix}{ymd}｜{cat}｜{title}", "head": head, "tail": tail})
-    stat["pending"] = pending
+        body = re.sub(r"\s+", " ", cur).strip()
+        cat, doubt = classify(head + " " + body, body, pos_kw)
+        out.append({"id": rid, "status": "pending", "ymd": ymd, "ar": over,
+                    "category": cat, "doubt": doubt, "old_title": cur,
+                    "new_title": ("AR｜" if over else "") + ymd + "｜" + cat + "｜" + body,
+                    "head": head, "tail": tail})
+    stat["pending"] = sum(1 for r in out if r["status"] == "pending")
+    stat["writes"] = writes
     return out, stat
 
 
@@ -268,8 +338,8 @@ def prune_backups(keep):
 
 
 def write_backup(out, total_rows, ar_days, keep, out_dir=None):
-    pend = [r for r in out if r["status"] == "pending"]
-    if not pend:
+    todo = [r for r in out if r["status"] in ("pending", "refresh")]
+    if not todo:
         return None
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     d = out_dir or os.path.join(SKILL_ROOT, "backups")
@@ -279,10 +349,10 @@ def write_backup(out, total_rows, ar_days, keep, out_dir=None):
         "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "ar_days": ar_days,
         "total_scanned": total_rows,
-        "pending_count": len(pend),
+        "pending_count": len(todo),
         "note": "改名会同时覆盖 title 与 custom_title，原值仅存于此文件。这不是自动回滚，需要时人工读回。",
-        "items": [{"id": r["id"], "old_title": r["old_title"],
-                   "planned_title": r["new_title"], "category": r["category"]} for r in pend],
+        "items": [{"id": r["id"], "status": r["status"], "old_title": r["old_title"],
+                   "planned_title": r["new_title"], "category": r["category"]} for r in todo],
     }
     with open(path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=1)
@@ -298,6 +368,9 @@ def doctor(con, ar_days, pos_kw, cfg):
     print(f"配置文件：{CONFIG_PATH if os.path.exists(CONFIG_PATH) else '（未创建，使用内置默认值）'}")
     if cfg.get("first_run"):
         print("[FIRST_RUN] 首次运行：参数确认后写入 config.json 并置 first_run=false。")
+    stale = unknown_config_keys()
+    if stale:
+        print(f"[WARN] config.json 含当前版本不认识的键：{', '.join(stale)}（已忽略，可删）")
     print(f"生效参数：ar_days={ar_days} backup={cfg['backup']} "
           f"backup_keep={cfg['backup_keep']} limit={cfg['limit']}")
     print(f"sessions 关键字段：完整 [OK]")
@@ -305,11 +378,28 @@ def doctor(con, ar_days, pos_kw, cfg):
     if n == 0:
         print("结论：没有待处理会话，无需运行。")
         return
-    cloud = sum(1 for r in rows if r[5] == "cloud")
-    idem = sum(1 for r in rows if IDEMPOTENT_RE.match(r[2] or r[1] or ""))
-    over = sum(1 for r in rows if r[4])
-    pending = [(r[0], r[1]) for r in rows
-               if not IDEMPOTENT_RE.match(r[2] or r[1] or "") and r[5] != "cloud"]
+
+    unchanged = refresh = cloud = 0
+    pending = []
+    for rid, title, custom, ymd, over, transport in rows:
+        cur = custom or title or ""
+        parsed = parse_formatted(cur)
+        over = bool(over)
+        if parsed:
+            was_ar, was_ymd, _ = parsed
+            if was_ymd == ymd and was_ar == over:
+                unchanged += 1
+                continue
+            if transport == "cloud":
+                cloud += 1
+                continue
+            refresh += 1
+            continue
+        if transport == "cloud":
+            cloud += 1
+            continue
+        pending.append((rid, cur))
+
     hit = empty_h = empty_t = 0
     cats = {}
     for rid, title in pending:
@@ -320,44 +410,48 @@ def doctor(con, ar_days, pos_kw, cfg):
         cat, _ = classify(head + " " + title, title, pos_kw)
         cats[cat] = cats.get(cat, 0) + 1
     p = len(pending)
-    print(f"幂等跳过（已符合格式）：{idem} 条")
-    print(f"待改名：{p} 条")
+    over = sum(1 for r in rows if r[4])
+    print(f"已完成、无新对话（跳过）：{unchanged} 条")
+    print(f"需重算前缀（有新对话或 AR 变化）：{refresh} 条")
+    print(f"待完整处理（新会话/未命名）：{p} 条")
     print(f"cloud 跳过：{cloud} 条")
-    if p == 0:
+    if p == 0 and refresh == 0:
         print()
-        print("建议：没有待改名会话，无需运行。如需重跑已改名的会话，先清理其标题前缀。")
+        print("建议：没有需要改动的会话，无需运行。")
         return
-    print(f"jsonl 命中：{hit}/{p}（{hit/p*100:.0f}%）")
-    print(f"首条消息为空：{empty_h} 条（{empty_h/p*100:.0f}%）")
-    print(f"末段消息为空：{empty_t} 条（{empty_t/p*100:.0f}%）")
+    if p:
+        print(f"jsonl 命中：{hit}/{p}（{hit/p*100:.0f}%）")
+        print(f"首条消息为空：{empty_h} 条（{empty_h/p*100:.0f}%）")
+        print(f"末段消息为空：{empty_t} 条（{empty_t/p*100:.0f}%）")
+        print(f"分类分布：{dict(sorted(cats.items(), key=lambda x: -x[1]))}")
     print(f"AR 占比（>{ar_days} 天）：{over}/{n}（{over/n*100:.0f}%）")
-    print(f"分类分布：{dict(sorted(cats.items(), key=lambda x: -x[1]))}")
     print()
     print("建议：")
-    if hit / p < 0.8:
+    if p and hit / p < 0.8:
         print("  [WARN] jsonl 命中率偏低，分类可能退化成仅凭标题判断；"
               "可确认会话记录目录结构（WORKBUDDY_HOME/projects）。")
     if ar_days > 0 and over / n > 0.5:
         print(f"  [WARN] AR 占比 {over/n*100:.0f}%，前缀区分度下降；如确属长期历史库，可调高 ar_days。")
-    if cats.get(FALLBACK_CATEGORY, 0) / p > 0.3:
+    if p and cats.get(FALLBACK_CATEGORY, 0) / p > 0.3:
         print(f"  [WARN] '{FALLBACK_CATEGORY}' 类占比偏高，建议在 config.json 的 keywords 补充项目名/公司名。")
     print("  首次使用建议 --limit 10 先看效果，确认后再全量。")
 
 
 def main():
     ap = argparse.ArgumentParser(description="conversation-tidy 批量预生成会话标题候选")
-    ap.add_argument("--init-config", action="store_true", help="生成 config.json 模板后退出")
+    ap.add_argument("--init-config", action="store_true", help="生成 config.json 模板后退出（已存在不覆盖）")
+    ap.add_argument("--reset-config", action="store_true", help="用内置默认值覆盖 config.json（列出被覆盖的项）")
     ap.add_argument("--json", action="store_true", help="输出 JSON（stdout 纯 JSON，诊断进 stderr）")
     ap.add_argument("--doctor", action="store_true", help="只做健康检查，不产出改名清单")
-    ap.add_argument("--limit", type=int, default=None, help="只处理前 N 条（覆盖 config）")
+    ap.add_argument("--limit", type=int, default=None, help="最多写入 N 条（覆盖 config；含新建与重算前缀）")
     ap.add_argument("--ar-days", type=int, default=None, help="超期天数阈值（覆盖 config；0=不标记）")
     ap.add_argument("--backup", dest="backup", action="store_true", default=None, help="强制开启快照")
     ap.add_argument("--no-backup", dest="backup", action="store_false", help="强制关闭快照")
     ap.add_argument("--backup-dir", default=None, help="快照输出目录（默认 Skill 根目录 backups/）")
     args = ap.parse_args()
 
-    if args.init_config:
-        write_default_config()
+    if args.init_config or args.reset_config:
+        write_default_config(reset=args.reset_config)
         return
 
     cfg = load_config()
@@ -397,13 +491,15 @@ def main():
         for r in out:
             if r["status"] == "skip_cloud":
                 print(f"SKIP[cloud] {r['old_title']}")
-                continue
-            flag = "?" if r["doubt"] else " "
-            print(f"{flag} {r['new_title']}")
-    pend = [r for r in out if r["status"] == "pending"]
-    print(f"--- 共 {stat['total_rows']} 条；待改名 {len(pend)}；"
-          f"cloud 跳过 {stat['skip_cloud']}；幂等跳过 {stat['idempotent']}；"
-          f"争议 {sum(1 for r in pend if r['doubt'])}；"
+            elif r["status"] == "refresh":
+                print(f"REFRESH    {r['old_title']}\n       ->  {r['new_title']}")
+            else:
+                flag = "?" if r["doubt"] else " "
+                print(f"{flag} {r['new_title']}")
+    print(f"--- 共 {stat['total_rows']} 条；新命名 {stat['pending']}；"
+          f"重算前缀 {stat['refresh']}；cloud 跳过 {stat['skip_cloud']}；"
+          f"无新对话跳过 {stat['unchanged']}；"
+          f"争议 {sum(1 for r in out if r['status'] == 'pending' and r['doubt'])}；"
           f"jsonl 未命中 {stat['missing_jsonl']} ---", file=sys.stderr)
 
 

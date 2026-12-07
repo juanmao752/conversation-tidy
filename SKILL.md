@@ -1,7 +1,7 @@
 ---
 name: conversation-tidy
-version: 1.4.0
-description: 批量重命名 WorkBuddy 侧边栏会话标题，按「YYMMDD｜事项类别｜主要内容」格式统一，超期会话加「AR｜」前缀标记归档。适用于用户说「整理会话标题」「批量重命名会话」「会话改名」「会话归档标记」「tidy conversations」等需求。只读数据库取清单，写入必须走官方重命名接口，不直接改数据库。带 config.json 集中配置（归档阈值/快照开关/自定义词表）、首次运行引导、运行前健康检查（--doctor）、限量试跑（--limit）与幂等保护。
+version: 1.5.0
+description: 批量重命名 WorkBuddy 侧边栏会话标题，按「YYMMDD｜事项类别｜主要内容」格式统一，超期会话加「AR｜」前缀标记归档。适用于用户说「整理会话标题」「批量重命名会话」「会话改名」「会话归档标记」「tidy conversations」等需求。只读数据库取清单，写入必须走官方重命名接口，不直接改数据库。带 config.json 集中配置（归档阈值/快照开关/自定义词表）、首次运行引导、运行前健康检查（--doctor）、限量试跑（--limit）与防漂移幂等（无新对话的会话连内容都不读，只重算日期前缀）。
 agent_created: true
 ---
 
@@ -151,6 +151,21 @@ JSONL 解析要点：消息行为 `{"type":"message","role":"user|assistant","co
 
 **容错**：`config.json` 缺失或 JSON 损坏时，自动回落内置默认值并在 stderr 告警，不会中断运行。所有字段均可省略。
 
+### 升级与恢复默认值
+
+`config.json` 是**个人文件，不随包分发**：`.gitignore` 已排除，打包脚本也不会把它打进 zip。升级只覆盖代码与 SKILL.md，个人配置原地保留。
+
+版本升级后字段变化的处理：
+
+| 情形 | 行为 |
+| :--- | :--- |
+| 新版本新增字段，你的 config 没有 | 读取时按内置默认值补齐，无需手动迁移 |
+| 新版本废弃字段，你的 config 还留着 | 忽略并使用默认值，`--doctor` 会告警列出这些键 |
+| 想整体回到出厂值 | `--reset-config`：覆盖为内置默认值，并逐项打印"旧值 → 新值" |
+| 只想改一两项 | 直接编辑 `config.json`，或命令行临时覆盖（`--ar-days 60`） |
+
+注意默认值变更不会自动影响已存在的 config：**你显式写过的值永远优先**。如果某版本调整了默认值而想跟随，用 `--reset-config` 后重新填个人项。
+
 ### 首次运行引导（Agent 必读）
 
 脚本检测到 `first_run: true` 时，会在 stderr 输出 `[FIRST_RUN]` 标记。**Agent 看到该标记后，先引导用户配置，不要直接全量写入。**
@@ -188,6 +203,22 @@ python scripts/prepare_titles.py              # 第 3 步：按 config 全量
 > **性能原则**：慢的根源不是改名动作，是"每次 tool call 一轮 LLM 往返"。串行 N 条 = N 轮往返。
 > 加速核心是**把往返次数从 N 压到个位数**：脚本一次算完 → LLM 只审一轮 → 并发批量写。
 
+### 步骤 0：防漂移判定（Agent 必须遵守）
+
+脚本按**标题里自带的命名日期**判定每条会话该怎么处理，输出三种状态。**Agent 不得越权改变动作类型。**
+
+| status | 含义 | Agent 该做什么 |
+| :--- | :--- | :--- |
+| 不出现在输出里 | 命名后无新对话，AR 状态也未变 | **什么都不做**。不读内容、不重新生成标题 |
+| `refresh` | 标题已存在，但日期或 AR 已过时 | **直接按 `new_title` 写入**。类别与内容由脚本原样保留，**禁止重新判断** |
+| `pending` | 新会话或未命名 | 走步骤 2 判断，可复核 `doubt` |
+
+**内容冻结原则**：一条会话的"类别｜内容"一旦定稿，之后只允许改前缀（日期、AR）。用户靠标题建立记忆，反复微调标题等于让记忆错位。只有用户明确说"这条重新命名"，才对那一条走完整流程。
+
+**判定为什么可靠**：标题里的 6 位日期就是命名当时的活跃日。它与数据库当前 `last_activity_at` 换算的日期一致 → 期间没有新对话；不一致 → 有新对话。不需要额外的"已处理账本"文件，数据库是唯一真相源，不存在状态与实际数据脱节的风险。
+
+典型时序：周一命名 100 条 → 一周内只开新会话 → 下周一再跑，那 100 条日期未变全部静默跳过，只处理这一周新增的会话。
+
 ### 步骤 1：脚本一次生成全部候选（0 次 LLM 往返）
 
 ```bash
@@ -197,17 +228,19 @@ python3 scripts/prepare_titles.py --json   # 在 Skill 根目录执行
 脚本一次性完成：只读查库 → 幂等过滤 → 读每条会话首尾 → 关键词分类 → 生成候选 → 输出 JSON。
 **禁止**在 LLM 里逐条手写 SQL、逐条读 jsonl——那正是旧版慢的原因。
 
-**JSON 输出结构**（`pending` 与 `skip_cloud` 字段完全一致，消费方不必分支处理）：
+**JSON 输出结构**（三种状态字段完全一致，消费方不必分支处理）：
 
 ```json
 {
-  "id": "完整UUID", "status": "pending 或 skip_cloud",
+  "id": "完整UUID", "status": "pending / refresh / skip_cloud",
   "ymd": "261207", "ar": false,
   "category": "工作 或 null", "doubt": false,
   "old_title": "原标题", "new_title": "新标题 或 null",
-  "head": "首条用户消息", "tail": "末 3 条消息合并"
+  "head": "首条用户消息（refresh 为空）", "tail": "末 3 条消息合并（refresh 为空）"
 }
 ```
+
+`refresh` 条目的 `head`/`tail` 为空是设计如此——它不需要内容证据，只重算前缀，因此也不读 jsonl，成本接近零。
 
 `doubt=true` 表示规则判断不了（含"待定"类），需 LLM 复核。诊断与汇总走 stderr，stdout 是纯 JSON，可直接管道消费。
 
@@ -215,7 +248,7 @@ python3 scripts/prepare_titles.py --json   # 在 Skill 根目录执行
 
 ### 步骤 2：LLM 只审争议项（1 次 LLM 往返）
 
-**只对 `doubt=true` 的条目**用首尾证据复核类别与内容。
+**只处理 `status=pending` 的条目，且只对 `doubt=true` 的**用首尾证据复核类别与内容。`refresh` 条目一律不审——它的类别与内容已定稿，改动即漂移。
 
 **同时必须警惕：规则判"无争议"也可能错**。以下情况即使 `doubt=false` 也要人工复核：
 
@@ -239,11 +272,12 @@ python3 scripts/prepare_titles.py --json   # 在 Skill 根目录执行
 - 参数：`conversationId`（完整 UUID，36 位）+ `title`（新标题）
 - 每轮并发 **10–15 条**，避免单轮过多导致超时
 - cloud 会话（`transport='cloud'`）报错则跳过记录，不中断
+- `pending` 与 `refresh` 用同一接口写入，只是 `refresh` 不需要前置判断
 - 幂等：`changed=false` 说明标题已是目标值，正常计入"无需变更"
 
 ### 步骤 4：汇总
 
-报告改名条数、跳过条数（幂等/原生归档/cloud/jsonl 未命中），以及本次改名的会话列表。
+报告四类计数：**新命名**（`pending`）、**重算前缀**（`refresh`）、**无新对话跳过**（不变）、**cloud 跳过**，以及 jsonl 未命中数。改写会话列表按 status 分组列出，便于用户核对"内容有没有被动过"。
 
 ### 性能对照（实测口径）
 
@@ -294,5 +328,6 @@ python3 scripts/prepare_titles.py --json   # 在 Skill 根目录执行
 - 2026-12-07 v1.0.2：取证规则改为首尾结合，禁止读全文；实测证明单看首尾各有盲区。
 - 2026-12-07 v1.1.0：三段式加速——脚本预生成候选、LLM 只审争议、同轮并发写入。
 - 2026-12-07 v1.2.0（分发版）：路径改 `~` 展开 + `WORKBUDDY_HOME`；词表去个人实名；新增 `keywords.json`；补路径基准声明与使用须知。
+- 2026-12-07 v1.5.0（防漂移）：标题自带日期成为唯一判定依据，输出 `pending/refresh/skip_cloud` 三态；命名后无新对话的会话硬跳过，不读内容也不重新生成；有新对话只重算日期与 AR 前缀，类别与内容冻结；新增 `--reset-config` 恢复出厂值并列出覆盖项、未知配置键告警；`--limit` 改为限制总写入条数（含 refresh）。
 - 2026-12-07 v1.4.0（配置层）：新增 `config.json` 集中配置（`first_run/ar_days/backup/backup_keep/limit/keywords`），优先级为 命令行 > config > 默认；新增 `--init-config` 与首次运行引导（脚本打 `[FIRST_RUN]` 标记、Agent 一次问完三个问题后写入并置 false）；快照按 `backup_keep` 自动清理、文件名精确到秒；配置损坏自动回落默认值并告警；`config.json` 不入库，仓库只带 `config.example.json`。
 - 2026-12-07 v1.3.0（同事反馈修订）：① `--json` 的 skip 条目补齐 `status/category/doubt/old_title/new_title/head/tail` 全字段；② jsonl 匹配改为完整 ID 优先 + 前 8 位兜底，并计入未命中统计；③ 末段取证由代码实现补齐为 3 条（此前文档写 3 条、代码只取 1 条）；④ 词表移除泛动词，兜底改"待定"并强制 `doubt=true`；⑤ 新增 `--doctor` 体检、`--limit N` 限量、`--backup` 旧标题快照、`--ar-days` 可调阈值；⑥ 补"首次运行"章节（Windows `python`、勿写 `/tmp`、先预览后写入）；⑦ 删除分发版中的个人库规模数字。
