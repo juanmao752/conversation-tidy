@@ -24,7 +24,7 @@ ROWS = []          # (id, title, custom_title, status, days_ago, transport, dele
 def add(sid, title, days=0, custom=None, status="completed", transport="local",
         deleted=None, ms=None, null_la=False):
     ROWS.append((sid, title, custom, status, days, transport, deleted,
-                 None if null_la else ms))
+                 ("NULL_TIME" if null_la else ms)))
 
 
 def build(root):
@@ -56,10 +56,24 @@ def build(root):
     add("abcdef12-9999-9999-9999-000000000002", "歧义会话B")
     add("head-user-0019", "问询函回复", days=1)                                     # head 取首条用户
     add("corrupt-0020", "损坏会话", days=2)                                         # 证据不可用
+    add("zw-body-0021", "250101｜工作｜甲\u200b乙 ", days=3)                          # 正文须逐字保留
+    add("bad-date-0022", "261399｜工作｜方案")                                        # 非法日期 → HOLD
+    add("null-id-0023", "空ID会话", days=1)                                          # id 为 NULL → error
+    add("weird-del-0024", "非法删除标记", days=1, deleted="unknown")                  # error
+    add("only-asst-0025", "只有助手开场", days=1)                                     # evidence=parsed
+    add("miss-ev-0026", "无会话文件", days=1)                                         # evidence=missing
+    add("abc00002-0000-0000-0000-000000000028", "他人bak文件")                        # HOLD 归属不明
+    add("abc00003-0000-0000-0000-000000000029", "同前缀A")                            # HOLD 归属不明
+    add("abc00003-9999-0000-0000-000000000030", "同前缀B")                            # HOLD 归属不明
 
     for sid, title, custom, status, days, transport, deleted, ms in ROWS:
-        la = int((time.time() - days * 86400) * 1000) if ms is None and not (
-            sid.startswith("null-ts")) else ms
+        la = int((time.time() - days * 86400) * 1000)
+        if ms == "NULL_TIME":
+            la = None
+        elif ms is not None:
+            la = ms
+        if sid == "null-id-0023":
+            sid = None
         con.execute("INSERT INTO sessions VALUES(?,?,?,?,?,?,?,?,?)",
                     (sid, title, custom, status, la, la, deleted, la, transport))
     con.commit()
@@ -81,6 +95,13 @@ def build(root):
          [("user", "<user_query>这是B会话的内容</user_query>")])
     with open(os.path.join(ws, "corrupt-0020.jsonl"), "w", encoding="utf-8") as f:
         f.write("{不是合法 JSON\n")
+    # 只有助手开场，没有用户消息
+    dump("only-asst-0025.jsonl", [("assistant", "你好，我是助手")])
+    # 前缀命中，但文件名声明的是另一个完整 ID（库中不存在）
+    dump("abc00002-7777-0000-0000-000000000099-bak.jsonl",
+         [("user", "<user_query>这是别人会话的内容</user_query>")])
+    # A、B 同前缀，只剩一份纯短名 → 归属不明
+    dump("abc00003.jsonl", [("user", "<user_query>分不清是谁的内容</user_query>")])
     return root
 
 

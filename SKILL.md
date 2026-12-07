@@ -1,6 +1,6 @@
 ---
 name: conversation-tidy
-version: 2.0.0
+version: 2.1.0
 description: 批量重命名 WorkBuddy 侧边栏会话标题，按「YYMMDD｜事项类别｜主要内容」格式统一，超期会话加「AR｜」前缀标记归档。适用于用户说「整理会话标题」「批量重命名会话」「会话改名」「会话归档标记」「tidy conversations」等需求。只读数据库取清单，写入必须走官方重命名接口，不直接改数据库。脚本只做机械层（日期/AR/格式/长度/证据状态/异常分流）并给出建议，类别与正文由 Agent 判定，写入前必须过 `--validate` 校验入口；带 config.json 集中配置、首次运行引导、健康检查（--doctor）、限量（--limit）与防漂移幂等（无新对话的会话连内容都不读，只重算日期前缀）。
 agent_created: true
 ---
@@ -201,14 +201,14 @@ python scripts/prepare_titles.py              # 第 3 步：按 config 全量
 ## 五、执行流程（机械层 + Agent 判定 + 校验层）
 
 > **分工原则**：脚本不做语义判断，Agent 不做机械计算。脚本负责日期、AR、格式、长度、证据状态；Agent 负责类别与正文；脚本再校验 Agent 的产出。
-> 这样分工的理由：标题只有十几字，靠关键词猜类别必然错分，而错分会随标题冻结而永久存在（实测 47 条里 8 条错分、全部 `doubt=false`）。Agent 本来就持有首尾证据，让它判、让脚本校验，比让脚本猜更可靠。
+> 这样分工的理由：标题只有十几字，靠关键词猜类别容易错分，而错分会随标题冻结而永久存在（审计定向构造的 8 条错分例全部 `doubt=false`；另用 47 条已定稿标题回测，不同词表变体与既有标签冲突 2–5 条）。Agent 本来就持有首尾证据——把判断放在信息更多的一端，比让脚本猜更合理。至于「Agent 比关键词更准」，尚无同样本对比，属尚未验证的假设。
 
 ### 步骤 0：六种状态的动作合同（Agent 必须遵守）
 
 | status | 产生拟写入项 | 读内容 | Agent 该做什么 |
 | :--- | :--- | :--- | :--- |
 | `unchanged` | 否 | 否 | **什么都不做**。不读内容、不重新生成。这类条目不会出现在输出里 |
-| `refresh` | 是（`new_title` 已给） | 否 | **直接按 `new_title` 写入**。类别与正文由脚本原样保留，**禁止重新判断** |
+| `refresh` | 是（`new_title` 已给） | 否 | **免语义复核，但仍须过校验入口**后才写。类别与正文由脚本原样保留，**禁止重新判断** |
 | `pending` | 否（只有建议） | 是 | 读首尾证据，自行定类别与正文，然后过校验入口 |
 | `HOLD` | 否 | 否 | **不写**。形似已命名但结构不合规 / jsonl 归属不明，列给用户确认 |
 | `error` | 否 | 否 | **不写**。字段异常（未知枚举、时间不可用、补前缀后超长），报告原因 |
@@ -221,9 +221,11 @@ python scripts/prepare_titles.py              # 第 3 步：按 config 全量
 ### 步骤 1：脚本生成候选（0 次 LLM 往返）
 
 ```bash
-python scripts/prepare_titles.py --json          # 在 Skill 根目录执行
-python scripts/prepare_titles.py --json --no-backup   # 纯 JSON 管道，不写快照
+# 必须落成文件，后面校验要用它做批次绑定
+python scripts/prepare_titles.py --json --no-backup > preview.json
 ```
+
+**不要把 `--json` 的输出当一次性管道用掉。** 它与后续 `--validate --batch` 是同一批候选的两端，缺了它就无法证明「要写的是审过的那一批」。
 
 脚本一次完成：只读查库 → 逐行校验字段 → 分流状态 → 读 pending 的首尾证据 → 给出建议 → 输出 JSON。
 **禁止**在 LLM 里逐条手写 SQL、逐条读 jsonl。
@@ -246,7 +248,7 @@ python scripts/prepare_titles.py --json --no-backup   # 纯 JSON 管道，不写
 
 - `suggested_category` **只是提示**，脚本不会把它当作最终类别。
 - `doubt=true` 表示建议不可靠（无建议或仅弱词命中），Agent 须自行判断。
-- `evidence` 是证据三态：只有 `usable` 才可直接定类；`parsed`/`found` 但无正文时须谨慎或暂缓；`missing` 一律暂缓。
+- `evidence` 是证据状态：只有 `usable`（**存在用户消息**）才可定类；`parsed`（有消息结构但无用户正文，例如只有助手开场）与 `missing` 一律不可命名——校验层会硬拒绝，不是仅作提示。
 - 汇总与诊断走 stderr，stdout 是纯 JSON。
 
 ### 步骤 2：Agent 判定 `pending`（全部，不是只审争议）
@@ -255,24 +257,36 @@ python scripts/prepare_titles.py --json --no-backup   # 纯 JSON 管道，不写
 
 1. 读 `head`（首条用户消息）与 `tail`（末 3 条消息），判断**这件事为谁做、为什么做**，而不是"用了什么工具"。
 2. 定一个类别（`工作/研究/个人/学习/待定`）与正文（项目名 + 主要事项，10–20 字为宜）。
-3. `evidence != usable` → **暂缓该条**，连同原因列给用户，不得凭标题硬猜。
+3. `evidence != usable` → **不要为它写决策**。校验层会按「证据不足」拒绝，写了也是白写。把这一条连同原因列给用户。
 4. 你的判断与 `suggested_category` 不一致时，一句话说明依据（用户会看）。
 
 **给用户看多少**：只列"你拿不准的"与"证据不足的"，其余直接进入校验。这是用户既定的偏好（B 模式）。
 
-### 步骤 3：写入前必须过校验入口
+### 步骤 3：写入前必须过校验入口（决策 + 预览批次一起交）
 
-把决策写成文件，交给脚本校验，**只写 `writable` 里的条目**：
+把决策写成文件，**连同步骤 1 的 `preview.json` 一起**交给脚本，只写 `writable` 里的条目：
 
 ```bash
 # decisions.json
 # {"decisions":[{"id":"...","category":"工作","title":"261207｜工作｜某项目尽调清单"}]}
-python scripts/prepare_titles.py --validate decisions.json > verdict.json
+python scripts/prepare_titles.py --validate decisions.json --batch preview.json > verdict.json
 ```
 
-脚本校验七项：id 属于本批次、同批次不重复、类别∈五类、标题结构完整、标题内类别与 `category` 一致、日期与 AR 与数据库一致、总长 ≤200；`refresh` 另校验类别与正文与原题逐字相同。
+`--batch` **必填**，缺了会直接退出。它的作用是绑定「你审过的那一批」：只有同时满足下列条件的条目才能写——
 
-被 `rejected` 的条目**逐条看原因再修**，不得绕过校验器直接调用接口。
+| 检查 | 挡住了什么 |
+| :--- | :--- |
+| id 在 `preview.json` 里 | 超出 `--limit` 的、预览后新建的会话被夹带写入 |
+| 原标题与预览时逐字相同 | 预览后用户手改的标题被覆盖 |
+| 日期与 AR 未变 | 预览后会话又活跃，写出过时前缀 |
+| 证据状态未变 | 判断依据换成了别的对话 |
+| 证据为 `usable` | 凭标题硬猜（`pending` 专用；`refresh` 不读证据，不受此限） |
+| 类别∈五类、标题结构完整、类别与 `category` 一致 | 结构错、类别错、字段打架 |
+| 日期与 AR 与数据库一致、总长 ≤200 | 前缀写错、超长 |
+| `refresh` 的类别与正文与原题**逐字**相同 | 借刷新之名改内容（含清洗掉零宽字符、空格） |
+| 同一 id 只提交一次 | 重复提交导致「先到先写」，结果不可预测 |
+
+被 `rejected` 的条目**逐条看原因再修**；若原因含「重新预览」，说明预览已过期，重跑步骤 1。**不得绕过校验器直接调用接口。**
 
 ### 步骤 4：并发批量写入（关键提速点）
 
@@ -303,14 +317,16 @@ python scripts/prepare_titles.py --validate decisions.json > verdict.json
 | 情况 | 处理 |
 | :--- | :--- |
 | 标题已完全合规且日期/AR 一致 | `unchanged`，不输出、不读内容 |
-| 标题**形似**已命名但缺段或类别非法 | `HOLD`：不冻结、不重包，列给用户确认 |
+| 标题**形似**已命名但缺段、类别非法或日期不是真实日历日 | `HOLD`：不冻结、不重包，列给用户确认 |
 | 会话标题过长 | 新命名由 Agent 控制正文长度；`refresh` 补前缀后超 200 → `error`，不截断 |
 | 标题为空 | 脚本给出 `head`（首条用户消息），由 Agent 提炼正文；无 `head` 则暂缓 |
 | jsonl 找不到或解析失败 | `evidence != usable`，该条**暂缓**，不得凭标题硬猜 |
-| jsonl 多个候选或属他人 | `HOLD`，`note` 标"归属不明"，不采用任何一份内容 |
+| jsonl 多个候选、文件名声明了别的 ID、或同前缀无法唯一归属 | `HOLD`，`note` 标「归属不明」，不采用任何一份内容 |
+| 数据库正被 WorkBuddy 写入、`-wal/-shm` 不可读 | **退出并说明原因**，不自动降级；确需读稳定快照时显式加 `--immutable-snapshot`（可能读到旧状态，不得用于写入判定） |
 | 用户要求改类别词表 | 改 `config.json` 的 `keywords`（影响**建议**与别名提示）或本文件第三节（影响判据定义） |
 | 用户要求创建定时任务 | 另行配置 automation，本 Skill 默认手动触发 |
-| 用户要求回退 | 无自动回滚；可读 `backups/` 快照，按需逐条改回 |
+| 用户要求回退 | 无自动回滚；可读 `backups/` 快照（`backup: false` 时没有快照），按需逐条改回 |
+| 决策与预览对不上 | 校验层逐条拒绝并提示「重新预览」；不要手改预览文件去凑 |
 | AR 占比过高（>50%） | `--doctor` 会提示；可调 `--ar-days 60` 放宽阈值 |
 
 ---
@@ -339,6 +355,7 @@ python scripts/prepare_titles.py --validate decisions.json > verdict.json
 - 2026-12-07 v1.1.0：三段式加速——脚本预生成候选、LLM 只审争议、同轮并发写入。
 - 2026-12-07 v1.2.0（分发版）：路径改 `~` 展开 + `WORKBUDDY_HOME`；词表去个人实名；新增 `keywords.json`；补路径基准声明与使用须知。
 - 2026-12-07 v1.5.1：修正第二节幂等表残留的旧语义（原写"日期格式匹配即跳过"，与步骤 0 的三态判定矛盾）。
+- 2026-12-07 v2.1.0（阶段 0–2 复核修订）：`--validate` 必须同时传 `--batch`，决策与预览批次绑定（id 归属、原标题、日期/AR、证据状态四项）；重复提交按整组拒绝；证据门槛落到校验层，`usable` 收紧为「存在用户消息」（助手开场不再算证据）；jsonl 归属改按文件名声明的 ID 判定，不再靠「唯一候选」推断；去掉 immutable 自动降级（活库读失败即退出，改由 `--immutable-snapshot` 显式启用）；refresh 只剥左端标记、正文逐字保留；六位非法日期判 `HOLD`；`id`/`deleted_at` 类型前置校验；决策文件结构错误不再静默成功。
 - 2026-12-07 v2.0.0（行为变更）：脚本不再定类。六种状态动作合同（unchanged/refresh/pending/HOLD/error/skip_cloud）；格式严格化，缺段或非法类别一律 `HOLD` 不重包；证据三态 `usable/parsed/found/missing`；jsonl 归属四条确定条件；新增 `--validate` 写入校验入口（七项校验）；AR 改浮点比较；未知枚举不再静默过滤；新增 `tests/` 回归夹具（39 条断言）。
 - 2026-12-07 v1.5.0（防漂移）：标题自带日期成为唯一判定依据，输出 `pending/refresh/skip_cloud` 三态；命名后无新对话的会话硬跳过，不读内容也不重新生成；有新对话只重算日期与 AR 前缀，类别与内容冻结；新增 `--reset-config` 恢复出厂值并列出覆盖项、未知配置键告警；`--limit` 改为限制总写入条数（含 refresh）。
 - 2026-12-07 v1.4.0（配置层）：新增 `config.json` 集中配置（`first_run/ar_days/backup/backup_keep/limit/keywords`），优先级为 命令行 > config > 默认；新增 `--init-config` 与首次运行引导（脚本打 `[FIRST_RUN]` 标记、Agent 一次问完三个问题后写入并置 false）；快照按 `backup_keep` 自动清理、文件名精确到秒；配置损坏自动回落默认值并告警；`config.json` 不入库，仓库只带 `config.example.json`。

@@ -90,10 +90,18 @@ python3 scripts/prepare_titles.py --doctor
 python3 scripts/prepare_titles.py --limit 10
 
 # 4. 确认没问题后再全量
-python3 scripts/prepare_titles.py --json
+python3 scripts/prepare_titles.py --json --no-backup > preview.json
 ```
 
-第 4 步输出 JSON 给 Agent 消费；如果你只想人眼看，去掉 `--json`。
+第 4 步输出 JSON 给 Agent 消费（**必须存成文件**，后面校验要用它绑定批次）；如果你只想人眼看，去掉 `--json`。
+
+Agent 拿到候选后写决策文件，再连同预览一起校验：
+
+```bash
+python3 scripts/prepare_titles.py --validate decisions.json --batch preview.json
+```
+
+`--batch` 必填。它保证写入的正是你审过的那一批：预览之后被手改、又有新对话、或超出 `--limit` 的条目，都会被拒绝。
 
 ---
 
