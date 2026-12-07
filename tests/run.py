@@ -27,10 +27,10 @@ def check(name, cond, detail=""):
     print(f"{'PASS' if cond else 'FAIL'}  {name}" + (f"  ← {detail}" if not cond and detail else ""))
 
 
-def run(root, *args, home=None):
+def run(root, *args, home=None, cwd=None):
     env = dict(os.environ, WORKBUDDY_HOME=home or os.path.join(root, ".workbuddy"))
     script = os.path.join(root, "skill", "scripts", "prepare_titles.py")
-    return subprocess.run([sys.executable, script, *args], capture_output=True, encoding="utf-8", env=env)
+    return subprocess.run([sys.executable, script, *args], capture_output=True, encoding="utf-8", env=env, cwd=cwd)
 
 
 def write_json(path, obj):
@@ -510,28 +510,31 @@ def run_release_regressions(root):
           set(result.stdout.splitlines()) == artifacts,
           f"旧规则仅匹配 {len(result.stdout.splitlines())} 个测试路径")
 
-    preview = os.path.relpath(os.path.join(root, "release-preview.json"))
-    result = run(root, "--json", "--output", preview)
-    with open(preview, encoding="utf-8") as f:
+    real_root = os.path.realpath(root)
+    preview_name = "release-preview.json"
+    preview_abs = os.path.join(real_root, preview_name)
+    result = run(root, "--json", "--output", preview_name, cwd=real_root)
+    with open(preview_abs, encoding="utf-8") as f:
         entries = json.load(f)
     check("T3 预览回执在 stderr，含绝对路径和条数、不含会话证据",
           result.returncode == 0 and not result.stdout
-          and f"已写入 {os.path.abspath(preview)}（{len(entries)} 条）" in result.stderr
+          and f"已写入 {preview_abs}（{len(entries)} 条）" in result.stderr
           and "问询函回复" not in result.stderr and "替某项目X" not in result.stderr,
           "旧版写成文件后没有预览回执")
     candidate = next(x for x in entries if x["id"] == "empty-title-0008")
-    decisions = write_json(os.path.join(root, "release-decisions.json"), {"decisions": [
+    decisions = write_json(os.path.join(real_root, "release-decisions.json"), {"decisions": [
         {"id": candidate["id"], "category": "工作", "title": f"{candidate['ymd']}｜工作｜哨兵正文"},
         {"id": "批次外", "category": "工作", "title": f"{candidate['ymd']}｜工作｜哨兵正文"},
     ]})
-    verdict = os.path.relpath(os.path.join(root, "release-verdict.json"))
-    result = run(root, "--validate", decisions, "--batch", preview, "--no-backup", "--output", verdict)
-    with open(verdict, encoding="utf-8") as f:
+    verdict_name = "release-verdict.json"
+    verdict_abs = os.path.join(real_root, verdict_name)
+    result = run(root, "--validate", decisions, "--batch", preview_name, "--no-backup", "--output", verdict_name, cwd=real_root)
+    with open(verdict_abs, encoding="utf-8") as f:
         outcome = json.load(f)
     check("T3 校验回执含绝对路径和可写、拒绝数，不含标题",
           result.returncode == 0 and not result.stdout and "哨兵正文" not in result.stderr
           and outcome["writable_count"] == 1 and len(outcome["rejected"]) == 1
-          and f"已写入 {os.path.abspath(verdict)}（可写 1 条｜拒绝 1 条）" in result.stderr,
+          and f"已写入 {verdict_abs}（可写 1 条｜拒绝 1 条）" in result.stderr,
           "旧版只有已有拒绝告警，没有校验回执")
 
     home = Path(root) / "naming-fixture"
