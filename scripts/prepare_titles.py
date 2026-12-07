@@ -220,7 +220,7 @@ def write_backup(out, total_rows, ar_days, out_dir=None):
     pend = [r for r in out if r["status"] == "pending"]
     if not pend:
         return None
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     d = out_dir or os.path.join(SKILL_ROOT, "backups")
     os.makedirs(d, exist_ok=True)
     path = os.path.join(d, f"backup-{stamp}.json")
