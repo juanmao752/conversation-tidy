@@ -21,6 +21,7 @@ backups/
 preview*.json
 decisions*.json
 verdict*.json
+exec*.json
 
 # 打包产物
 *.zip

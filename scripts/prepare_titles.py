@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 """
-conversation-tidy 候选生成与写入校验。
+conversation-tidy 候选生成、写入校验与可选批量执行。
 
-职责边界（v2.2）：
-  机械层：查库、算日期、判 AR、格式校验、证据状态、长度校验、HOLD/error 判定
+职责边界（v2.4）：
+  机械层：查库、算日期、判 AR、格式校验、证据状态、UTF-16 长度校验、HOLD/error 判定
   建议层：给出「建议类别 + 命中词 + 弱词提示」，仅供参考，不是自动放行
-  校验层：接收 Agent 决策 + 预览批次，两者对齐才输出可写清单
+  校验层：接收 Agent 决策（精简 body/短 ID 或完整 title）+ 预览批次，两者对齐才输出可写清单
+  执行层：仅在显式传 --execute 时调用 WorkBuddy 本地官方改名接口，不可用时自动输出工具补写清单
 
-本脚本从不写数据库，也从不调用改名接口。类别与正文由 Agent 判定。
+本脚本从不直接写数据库。类别与正文由 Agent 判定。
 
 用法：
   python scripts/prepare_titles.py --doctor                     # 只读体检
   python scripts/prepare_titles.py --json --output "<临时目录>/preview.json"
-  python scripts/prepare_titles.py --validate "<临时目录>/decisions.json" --batch "<临时目录>/preview.json"
+  python scripts/prepare_titles.py --validate "<临时目录>/decisions.json" --batch "<临时目录>/preview.json" --output "<临时目录>/verdict.json" --execute --exec-report "<临时目录>/exec.json"
   python scripts/prepare_titles.py --init-config | --reset-config
 配置优先级：命令行 > config.json > 内置默认。Windows 用 `python`。
 """
-import sqlite3, json, glob, os, re, sys, argparse, datetime, pathlib
+import argparse, concurrent.futures, datetime, glob, http.client, itertools, json, os, pathlib, re, socket, sqlite3, sys, threading, time, urllib.parse
 from collections import deque, Counter
 from contextlib import closing
 
@@ -79,8 +80,46 @@ UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{
 UUID_TOKEN_RE = re.compile(r"(?<![0-9a-fA-F])" + UUID_RE.pattern + r"(?![0-9a-fA-F])")
 
 SHORT_UUID_RE = re.compile(r"[0-9a-fA-F]{8}")
+SHORT_HEX_PREFIX_RE = re.compile(r"[0-9a-fA-F]{4,35}")
+TINY_HEX_PREFIX_RE = re.compile(r"[0-9a-fA-F]{1,3}")
+
+LINE_SEPARATORS = ("\r", "\n", "\u0085", "\u2028", "\u2029")
+UNICODE_LINE_SEPS = ("\u0085", "\u2028", "\u2029")
+MCP_TOOL_NAME = "workbuddy_app_set_conversation_title"
+MCP_VERSION = "2.4.0"
+MCP_PROTOCOL_VERSION = "2025-03-26"
+MCP_SYS_FAIL_KEYWORDS = (
+    "tool not found",
+    "unknown tool",
+    "not a valid tool",
+    "tool is not allowed",
+    "not in allowed",
+    "unauthorized",
+    "invalid token",
+    "signature",
+    "context verification",
+    "mcp context",
+)
+MCP_INIT_KEYWORDS = ("initialize", "session")
+MCP_RETRYABLE_KEYWORDS = ("conflict", "timeout", "retryable")
+_REQ_ID_COUNTER = itertools.count(1)
+_REQ_ID_LOCK = threading.Lock()
 
 NULL_ID = "<空ID>"
+
+
+def utf16_len(s):
+    """对齐 JavaScript String.length（UTF-16 码元数）。"""
+    return len(s.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
+def has_line_separator(s):
+    return any(ch in s for ch in LINE_SEPARATORS)
+
+
+def _next_req_id():
+    with _REQ_ID_LOCK:
+        return next(_REQ_ID_COUNTER)
 
 
 # ---------- 配置 ----------
@@ -110,7 +149,7 @@ def custom_category_list(data):
         enabled = item.get("enabled", True) if isinstance(item, dict) else None
         if (not isinstance(name, str) or not name or name != name.strip() or not name.isprintable()
                 or any(sep in name for sep in ("｜", "|")) or name in CATEGORIES or names[name] > 1
-                or len(name) > MAX_TITLE - len("AR｜YYMMDD｜｜字")
+                or utf16_len(name) > MAX_TITLE - utf16_len("AR｜YYMMDD｜｜字")
                 or not isinstance(description, str) or not clean(description)
                 or type(enabled) is not bool):
             print(f"[WARN] custom_categories 第 {index} 项无效或重名，已忽略。", file=sys.stderr)
@@ -245,6 +284,51 @@ def fetch_rows(con):
     return con.execute(
         "SELECT id, title, custom_title, status, transport, deleted_at, last_activity_at "
         "FROM sessions").fetchall()
+
+
+def read_current_account_uid(wb_home=None):
+    """只读取 WB_HOME/auth/workbuddy-desktop.info 的 $.account.uid，失败静默返回 None。"""
+    info_path = os.path.join(wb_home or WB_HOME, "auth", "workbuddy-desktop.info")
+    try:
+        with open(info_path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+        uid = data["account"]["uid"]
+        if isinstance(uid, str) and uid.strip():
+            return uid.strip()
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def fetch_owner_map(con):
+    """独立读取 id -> user_id 映射，不动 fetch_rows 的 7 列契约。"""
+    try:
+        return dict(con.execute("SELECT id, user_id FROM sessions").fetchall())
+    except sqlite3.OperationalError:
+        return None
+
+
+def compute_exclusions(rows, owner_map, account_uid, self_sid=None):
+    """返回 (excluded_ids, self_count, other_user_count)。
+
+    跨账号过滤须同时满足三条安全前提：
+      1) account_uid 为非空字符串；
+      2) owner_map 非 None 且 rows 中当前账号至少命中 1 条（证明口径一致）；
+      3) 仅排除 user_id 为非空字符串且不等于 account_uid 的行（保留 None 和 ''）。
+    """
+    self_norm = self_sid.strip().lower() if isinstance(self_sid, str) and self_sid.strip() else None
+    self_ids = {
+        r[0] for r in rows
+        if self_norm and isinstance(r[0], str) and r[0].lower() == self_norm
+    }
+    other_ids = set()
+    if (isinstance(account_uid, str) and account_uid and owner_map is not None
+            and any(owner_map.get(r[0]) == account_uid for r in rows)):
+        for r in rows:
+            owner = owner_map.get(r[0])
+            if isinstance(owner, str) and owner not in ("", account_uid):
+                other_ids.add(r[0])
+    return self_ids | other_ids, len(self_ids), len(other_ids - self_ids)
 
 
 # ---------- 机械层 ----------
@@ -417,8 +501,8 @@ def plan_row(r, now_ms, ar_days, extra, *, custom_categories=()):
         if was_ymd == ymd and was_ar == ar:
             return row(sid, "unchanged", ymd, ar, cur, note="活跃日与 AR 状态一致")
         new = ("AR｜" if ar else "") + ymd + "｜" + cat + "｜" + body
-        if len(new) > MAX_TITLE:
-            return row(sid, "error", ymd, ar, cur, note=f"补前缀后超长：{len(new)} > {MAX_TITLE}")
+        if utf16_len(new) > MAX_TITLE:
+            return row(sid, "error", ymd, ar, cur, note=f"补前缀后超长：{utf16_len(new)} > {MAX_TITLE}")
         return row(sid, "refresh", ymd, ar, cur, new=new, cat=cat, note="仅重算前缀")
 
     if looks_formatted(cur):
@@ -554,8 +638,8 @@ def decision_error(before, current, decision, categories=CATEGORIES):
     title, cat = decision.get("title"), decision.get("category")
     if not isinstance(title, str):
         return f"title 必须是字符串，当前是 {type(title).__name__}"
-    if len(title) > MAX_TITLE:
-        return f"标题超长：{len(title)} > {MAX_TITLE}"
+    if utf16_len(title) > MAX_TITLE:
+        return f"标题超长：{utf16_len(title)} > {MAX_TITLE}"
     if current["status"] == "refresh":
         if title != current["new_title"] or cat != current["suggested_category"]:
             return "已定稿项只能改前缀，类别与正文须逐字原样"
@@ -564,6 +648,8 @@ def decision_error(before, current, decision, categories=CATEGORIES):
         return f"类别非法或已停用：{cat!r}"
     if title != title.strip() or title[:1] in ("\u200b", "\ufeff") or title[-1:] in ("\u200b", "\ufeff"):
         return "标题首尾含空白或零宽字符"
+    if any(ch in title for ch in UNICODE_LINE_SEPS):
+        return "标题含行分隔符（U+0085/U+2028/U+2029），官方接口会改写为空格，请去除后重试"
     p = parse_strict(title, categories=categories)
     if not p:
         return "标题结构不合规，须为合法日期、类别与非空单行正文"
@@ -575,28 +661,108 @@ def decision_error(before, current, decision, categories=CATEGORIES):
     return None
 
 
-def validate_decisions(con, decisions, batch, ar_days, extra, *, rows=None, custom_categories=()):
+def resolve_id(raw_id, candidate_ids, self_sid=None):
+    """将完整 ID 或 ≥4 位唯一十六进制短前缀解析为完整 ID。
+
+    非十六进制字符串（如测试中的“不存在-0000”）原样透传给 decision_error，
+    以保持既有报错口径与回归测试兼容。
+    """
+    if not isinstance(raw_id, str) or not raw_id:
+        return None, "缺少 id 或 id 不是非空字符串"
+    if raw_id in candidate_ids:
+        return raw_id, None
+    self_norm = self_sid.strip() if isinstance(self_sid, str) and self_sid.strip() else None
+    if self_norm and raw_id.lower() == self_norm.lower():
+        return self_norm, None
+    if TINY_HEX_PREFIX_RE.fullmatch(raw_id):
+        return None, f"id 前缀过短（至少 4 位十六进制），或直接填完整 UUID：{raw_id}"
+    if SHORT_HEX_PREFIX_RE.fullmatch(raw_id):
+        low = raw_id.lower()
+        hits = [k for k in candidate_ids if isinstance(k, str) and k.lower().startswith(low)]
+        if self_norm and self_norm.lower().startswith(low) and self_norm not in hits:
+            hits.append(self_norm)
+        if len(hits) == 1:
+            return hits[0], None
+        if len(hits) > 1:
+            return None, f"id 前缀不唯一（命中 {len(hits)} 条），请写完整 UUID：{raw_id}"
+        return None, f"id 未命中本批可校验候选：{raw_id}"
+    return raw_id, None
+
+
+def expand_one_decision(full_sid, d, current):
+    """支持旧 title 格式与新 body/refresh 极简格式，统一展开为 {id, category, title}。"""
+    has_title = "title" in d
+    has_body = "body" in d
+    if has_title and has_body:
+        return None, "title 与 body 不能同时提供"
+    if has_title:
+        return {"id": full_sid, "category": d.get("category"), "title": d.get("title")}, None
+    if current is None:
+        return {"id": full_sid, "category": d.get("category"), "title": d.get("body")}, None
+    if current["status"] == "refresh" and not has_body and "category" not in d:
+        return {
+            "id": full_sid,
+            "category": current["suggested_category"],
+            "title": current["new_title"],
+        }, None
+    body = d.get("body")
+    if not isinstance(body, str):
+        return None, "body 必须是字符串"
+    if not body:
+        return None, "正文不能为空"
+    if body != body.strip() or body[:1] in ("\u200b", "\ufeff") or body[-1:] in ("\u200b", "\ufeff"):
+        return None, "正文首尾含空白或零宽字符"
+    if has_line_separator(body):
+        return None, "正文含换行或行分隔符（U+0085/U+2028/U+2029）"
+    cat = d.get("category")
+    if not isinstance(cat, str):
+        return None, "category 必须是字符串"
+    title = ("AR｜" if current["ar"] else "") + current["ymd"] + "｜" + cat + "｜" + body
+    return {"id": full_sid, "category": cat, "title": title}, None
+
+
+def validate_decisions(con, decisions, batch, ar_days, extra, *, rows=None, custom_categories=(), self_sid=None):
     out, _ = build(con, ar_days, extra, rows=rows, custom_categories=custom_categories)
     categories = [*CATEGORIES, *(item["name"] for item in custom_categories if item["enabled"])]
     by_id = {x["id"]: x for x in out if x["status"] in VALIDATABLE}
-    counts = Counter(d.get("id") for d in decisions if isinstance(d.get("id"), str))
-    writable, rejected, duplicates = [], [], set()
+    candidate_ids = set(by_id) | set(batch)
+    self_norm = self_sid.strip().lower() if isinstance(self_sid, str) and self_sid.strip() else None
+
+    # 阶段 1：全量解析 ID
+    resolved = []
     for d in decisions:
-        sid = d.get("id")
-        if not isinstance(sid, str) or not sid:
-            rejected.append({"id": NULL_ID, "reason": "缺少 id 或 id 不是非空字符串"})
+        raw_id = d.get("id")
+        full_sid, err = resolve_id(raw_id, candidate_ids, self_sid=self_sid)
+        resolved.append((d, raw_id, full_sid, err))
+
+    # 阶段 2：在展开/校验 body 前统一做重复计数，杜绝同 ID 一合法一非法绕过整组拒绝
+    counts = Counter(full_sid for _, _, full_sid, err in resolved if err is None and full_sid is not None)
+
+    writable, rejected, duplicates = [], [], set()
+    # 阶段 3：按优先级逐条裁定
+    for d, raw_id, full_sid, err in resolved:
+        if err:
+            shown = raw_id if isinstance(raw_id, str) and raw_id else NULL_ID
+            rejected.append({"id": shown, "reason": err})
             continue
-        if counts[sid] > 1:
-            if sid not in duplicates:
-                rejected.append({"id": sid, "reason": f"重复提交同一 id（{counts[sid]} 次），本组全部拒绝"})
-                duplicates.add(sid)
+        if counts[full_sid] > 1:
+            if full_sid not in duplicates:
+                rejected.append({"id": full_sid, "reason": f"重复提交同一 id（{counts[full_sid]} 次），本组全部拒绝"})
+                duplicates.add(full_sid)
             continue
-        item = by_id.get(sid)
-        reason = decision_error(batch.get(sid), item, d, categories)
+        if self_norm and full_sid.lower() == self_norm:
+            rejected.append({"id": full_sid, "reason": "当前运行会话不参与本次自动改名，请留到下次整理"})
+            continue
+        item = by_id.get(full_sid)
+        nd, exp_err = expand_one_decision(full_sid, d, item)
+        if exp_err:
+            rejected.append({"id": full_sid, "reason": exp_err})
+            continue
+        reason = decision_error(batch.get(full_sid), item, nd, categories)
         if reason:
-            rejected.append({"id": sid, "reason": reason})
+            rejected.append({"id": full_sid, "reason": reason})
         else:
-            writable.append({"id": sid, "title": d["title"], "status": item["status"]})
+            writable.append({"id": full_sid, "title": nd["title"], "status": item["status"]})
     return {"writable": writable, "rejected": rejected,
             "batch_size": len(batch), "decision_count": len(decisions),
             "writable_count": len(writable)}
@@ -653,11 +819,448 @@ def write_backup(writable, rows, ar_days, keep, out_dir=None):
     raise OSError("快照文件连续重名，未写入")
 
 
+# ---------- 本地官方 MCP 直连执行器（可选快路径，自动降级） ----------
+
+def find_local_mcp_server(raw_config):
+    """从 CODEBUDDY_MCP_CONFIG 中寻找合规的本机回环 MCP 端点，失败返回 None。"""
+    if not isinstance(raw_config, str) or not raw_config.strip():
+        return None
+    try:
+        cfg = json.loads(raw_config)
+    except ValueError:
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    servers = cfg.get("mcpServers")
+    if not isinstance(servers, dict):
+        if any(isinstance(v, dict) and isinstance(v.get("url"), str) for v in cfg.values()):
+            servers = cfg
+        else:
+            return None
+
+    ordered_keys = []
+    if "connector-proxy" in servers:
+        ordered_keys.append("connector-proxy")
+    for k in servers:
+        if k != "connector-proxy":
+            ordered_keys.append(k)
+
+    for key in ordered_keys:
+        srv = servers.get(key)
+        if not isinstance(srv, dict):
+            continue
+        url = srv.get("url")
+        headers = srv.get("headers")
+        if not isinstance(url, str) or not isinstance(headers, dict):
+            continue
+        try:
+            u = urllib.parse.urlsplit(url)
+            port = u.port if u.port is not None else 80
+        except ValueError:
+            continue
+        if u.scheme != "http" or u.hostname not in ("127.0.0.1", "localhost"):
+            continue
+        clean_headers = {
+            k: v for k, v in headers.items()
+            if isinstance(k, str) and isinstance(v, str) and v
+        }
+        lower_map = {k.lower(): v for k, v in clean_headers.items()}
+        if not (lower_map.get("authorization") and lower_map.get("x-workbuddy-mcp-context")):
+            continue
+        path = (u.path or "/mcp") + (("?" + u.query) if u.query else "")
+        return {
+            "host": u.hostname,
+            "port": port,
+            "path": path,
+            "headers": clean_headers,
+        }
+    return None
+
+
+def redact_secrets(text, server=None, max_len=200):
+    """遮蔽鉴权头原值、去 Bearer 前缀值及长 token 首尾片段，并截断长度。"""
+    s = "" if text is None else str(text)
+    if server and isinstance(server.get("headers"), dict):
+        secrets = set()
+        for val in server["headers"].values():
+            if not isinstance(val, str):
+                continue
+            candidates = [val]
+            if val.lower().startswith("bearer "):
+                candidates.append(val[7:].strip())
+            for c in candidates:
+                if len(c) >= 8:
+                    secrets.add(c)
+                if len(c) >= 24:
+                    secrets.add(c[:16])
+                    secrets.add(c[-16:])
+        for secret in sorted(secrets, key=len, reverse=True):
+            if secret in s:
+                s = s.replace(secret, "***")
+    s = s.replace("\r", " ").replace("\n", " ").strip()
+    if len(s) > max_len:
+        s = s[:max_len] + "…"
+    return s
+
+
+def _parse_mcp_body(raw_text, content_type, req_id):
+    """解析 JSON 或 SSE（按空行分事件，拼接多行 data:）响应。"""
+    ct = (content_type or "").lower()
+    if "text/event-stream" in ct:
+        last_obj = None
+        for event in re.split(r"\r?\n\r?\n", raw_text):
+            data_lines = []
+            for line in event.splitlines():
+                if line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip(" "))
+            if not data_lines:
+                continue
+            chunk = "\n".join(data_lines).strip()
+            if not chunk or chunk == "[DONE]":
+                continue
+            try:
+                obj = json.loads(chunk)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                last_obj = obj
+                if obj.get("id") == req_id:
+                    return obj
+        return last_obj
+    try:
+        obj = json.loads(raw_text)
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _post_mcp_json(server, payload, timeout=10.0, session_id=None):
+    """单次短连接 POST（不走系统代理，每次新建连接保证线程安全）。"""
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req_headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "Connection": "close",
+    }
+    req_headers.update(server["headers"])
+    if session_id:
+        req_headers["mcp-session-id"] = session_id
+    conn = http.client.HTTPConnection(server["host"], server["port"], timeout=timeout)
+    try:
+        conn.request("POST", server["path"], body=body, headers=req_headers)
+        resp = conn.getresponse()
+        raw_bytes = resp.read()
+        content_type = resp.getheader("Content-Type") or ""
+        resp_session_id = resp.getheader("mcp-session-id")
+        return resp.status, content_type, resp_session_id, raw_bytes.decode("utf-8", errors="replace")
+    finally:
+        conn.close()
+
+
+def _mcp_initialize(server, timeout=10.0):
+    """仅在单线程探针阶段作为握手兜底调用，返回 session_id（可为 None）。"""
+    init_id = _next_req_id()
+    init_payload = {
+        "jsonrpc": "2.0",
+        "id": init_id,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "conversation-tidy", "version": MCP_VERSION},
+        },
+    }
+    try:
+        status, ct, resp_sid, raw_text = _post_mcp_json(server, init_payload, timeout=timeout)
+    except (OSError, http.client.HTTPException):
+        return False, None
+    if status != 200:
+        return False, None
+    obj = _parse_mcp_body(raw_text, ct, init_id)
+    if not isinstance(obj, dict) or "error" in obj or not isinstance(obj.get("result"), dict):
+        return False, None
+    notify_payload = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    try:
+        _post_mcp_json(server, notify_payload, timeout=timeout, session_id=resp_sid)
+    except (OSError, http.client.HTTPException):
+        return False, resp_sid
+    return True, resp_sid
+
+
+def _extract_result_text(result):
+    content = result.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                return item["text"]
+    return ""
+
+
+def _is_init_hint(text):
+    low = (text or "").lower()
+    if any(kw in low for kw in MCP_SYS_FAIL_KEYWORDS):
+        return False
+    return any(kw in low for kw in MCP_INIT_KEYWORDS)
+
+
+def mcp_rename_once(server, conversation_id, title, timeout=10.0,
+                    allow_init_fallback=False, session_id=None):
+    """单次调用官方 MCP 工具，严格区分业务失败与系统降级。"""
+    req_id = _next_req_id()
+    payload = {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "tools/call",
+        "params": {
+            "name": MCP_TOOL_NAME,
+            "arguments": {"conversationId": conversation_id, "title": title},
+        },
+    }
+    try:
+        status, ct, resp_sid, raw_text = _post_mcp_json(
+            server, payload, timeout=timeout, session_id=session_id
+        )
+    except (ConnectionError, TimeoutError, socket.timeout, http.client.HTTPException, OSError) as e:
+        return {
+            "outcome": "retryable",
+            "reason": f"连接失败：{type(e).__name__}",
+            "sys_on_exhaust": True,
+            "session_id": session_id,
+        }
+
+    eff_sid = resp_sid or session_id
+    if status in (502, 503, 504):
+        return {
+            "outcome": "retryable",
+            "reason": f"HTTP {status}",
+            "sys_on_exhaust": True,
+            "session_id": eff_sid,
+        }
+    if status in (401, 403):
+        return {
+            "outcome": "sys_fail",
+            "reason": f"HTTP {status} 鉴权失败",
+            "sys_on_exhaust": True,
+            "session_id": eff_sid,
+        }
+    if status != 200:
+        if allow_init_fallback and _is_init_hint(raw_text):
+            ok, new_sid = _mcp_initialize(server, timeout=timeout)
+            if ok:
+                return mcp_rename_once(
+                    server, conversation_id, title,
+                    timeout=timeout, allow_init_fallback=False,
+                    session_id=new_sid or eff_sid,
+                )
+        return {
+            "outcome": "sys_fail",
+            "reason": f"HTTP {status}",
+            "sys_on_exhaust": True,
+            "session_id": eff_sid,
+        }
+
+    obj = _parse_mcp_body(raw_text, ct, req_id)
+    if not isinstance(obj, dict):
+        return {
+            "outcome": "sys_fail",
+            "reason": "MCP 响应非合法 JSON",
+            "sys_on_exhaust": True,
+            "session_id": eff_sid,
+        }
+
+    if "error" in obj:
+        err = obj.get("error")
+        err_msg = err.get("message", "") if isinstance(err, dict) else str(err)
+        if allow_init_fallback and _is_init_hint(err_msg):
+            ok, new_sid = _mcp_initialize(server, timeout=timeout)
+            if ok:
+                return mcp_rename_once(
+                    server, conversation_id, title,
+                    timeout=timeout, allow_init_fallback=False,
+                    session_id=new_sid or eff_sid,
+                )
+        return {
+            "outcome": "sys_fail",
+            "reason": redact_secrets(err_msg or "MCP JSON-RPC error", server),
+            "sys_on_exhaust": True,
+            "session_id": eff_sid,
+        }
+
+    result = obj.get("result")
+    if not isinstance(result, dict):
+        return {
+            "outcome": "sys_fail",
+            "reason": "MCP 响应缺少 result 对象",
+            "sys_on_exhaust": True,
+            "session_id": eff_sid,
+        }
+
+    text = _extract_result_text(result)
+    if result.get("isError"):
+        low = text.lower()
+        if any(kw in low for kw in MCP_SYS_FAIL_KEYWORDS):
+            return {
+                "outcome": "sys_fail",
+                "reason": redact_secrets(text or "MCP 工具拒绝或未授权", server),
+                "sys_on_exhaust": True,
+                "session_id": eff_sid,
+            }
+        if allow_init_fallback and _is_init_hint(text):
+            ok, new_sid = _mcp_initialize(server, timeout=timeout)
+            if ok:
+                return mcp_rename_once(
+                    server, conversation_id, title,
+                    timeout=timeout, allow_init_fallback=False,
+                    session_id=new_sid or eff_sid,
+                )
+        if any(kw in low for kw in MCP_RETRYABLE_KEYWORDS):
+            return {
+                "outcome": "retryable",
+                "reason": redact_secrets(text or "临时冲突或超时", server),
+                "sys_on_exhaust": False,
+                "session_id": eff_sid,
+            }
+        return {
+            "outcome": "biz_fail",
+            "reason": redact_secrets(text or "工具返回业务错误", server),
+            "sys_on_exhaust": False,
+            "session_id": eff_sid,
+        }
+
+    parsed = None
+    if isinstance(result.get("structuredContent"), dict):
+        parsed = result["structuredContent"]
+    elif text:
+        try:
+            cand = json.loads(text)
+            if isinstance(cand, dict):
+                parsed = cand
+        except ValueError:
+            parsed = None
+    if isinstance(parsed, dict) and parsed.get("changed") is False:
+        return {"outcome": "unchanged", "reason": "", "sys_on_exhaust": False, "session_id": eff_sid}
+    return {"outcome": "changed", "reason": "", "sys_on_exhaust": False, "session_id": eff_sid}
+
+
+def _call_with_retry(server, conversation_id, title, *, timeout=10.0,
+                     retry_delay=0.3, allow_init_fallback=False, session_id=None):
+    res = mcp_rename_once(
+        server, conversation_id, title,
+        timeout=timeout, allow_init_fallback=allow_init_fallback, session_id=session_id,
+    )
+    if res["outcome"] != "retryable":
+        return res
+    if retry_delay > 0:
+        time.sleep(retry_delay)
+    res2 = mcp_rename_once(
+        server, conversation_id, title,
+        timeout=timeout, allow_init_fallback=False, session_id=res.get("session_id") or session_id,
+    )
+    if res2["outcome"] == "retryable":
+        final_outcome = "sys_fail" if res2.get("sys_on_exhaust", res.get("sys_on_exhaust")) else "biz_fail"
+        return {
+            "outcome": final_outcome,
+            "reason": res2["reason"],
+            "sys_on_exhaust": res2.get("sys_on_exhaust", True),
+            "session_id": res2.get("session_id") or session_id,
+        }
+    return res2
+
+
+def execute_renames(writable, transport="auto", workers=4, mcp_config_raw=None, *,
+                    wave_size=None, retry_delay=0.3, timeout=10.0):
+    """按探针 + 分波并发执行批量改名，任何系统故障精确降级为 pending_tool_calls。"""
+    t0 = time.monotonic()
+    changed, unchanged, failed, pending_tool_calls = [], [], [], []
+    server = find_local_mcp_server(mcp_config_raw) if transport == "auto" else None
+
+    def to_tool_call(item):
+        return {"conversationId": item["id"], "title": item["title"]}
+
+    def finish(used):
+        return {
+            "transport_used": used,
+            "total": len(writable),
+            "changed": changed,
+            "unchanged": unchanged,
+            "failed": failed,
+            "pending_tool_calls": pending_tool_calls,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        }
+
+    if not writable:
+        return finish("mcp" if (transport == "auto" and server is not None) else "tool_fallback")
+
+    if transport == "tool" or server is None:
+        pending_tool_calls.extend(to_tool_call(item) for item in writable)
+        return finish("tool_fallback")
+
+    # 第 1 步：单线程探针（允许在此阶段做一次 initialize 兜底并捕获 session_id）
+    first = writable[0]
+    probe = _call_with_retry(
+        server, first["id"], first["title"],
+        timeout=timeout, retry_delay=retry_delay, allow_init_fallback=True, session_id=None,
+    )
+    if probe["outcome"] == "sys_fail":
+        pending_tool_calls.extend(to_tool_call(item) for item in writable)
+        return finish("tool_fallback")
+
+    session_id = probe.get("session_id")
+    if probe["outcome"] == "changed":
+        changed.append({"id": first["id"], "title": first["title"]})
+    elif probe["outcome"] == "unchanged":
+        unchanged.append({"id": first["id"], "title": first["title"]})
+    else:
+        failed.append({"id": first["id"], "title": first["title"], "reason": probe["reason"]})
+
+    # 第 2 步：分波并发跑剩余项（并发阶段只读 server 与 session_id）
+    rest = writable[1:]
+    wsize = wave_size if wave_size is not None else max(1, workers * 4)
+    idx = 0
+    while idx < len(rest):
+        wave = rest[idx:idx + wsize]
+        idx += len(wave)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [
+                pool.submit(
+                    _call_with_retry, server, item["id"], item["title"],
+                    timeout=timeout, retry_delay=retry_delay,
+                    allow_init_fallback=False, session_id=session_id,
+                )
+                for item in wave
+            ]
+            wave_results = [f.result() for f in futs]
+
+        saw_sys_fail = False
+        for item, res in zip(wave, wave_results):
+            outcome = res["outcome"]
+            if outcome == "changed":
+                changed.append({"id": item["id"], "title": item["title"]})
+            elif outcome == "unchanged":
+                unchanged.append({"id": item["id"], "title": item["title"]})
+            elif outcome == "sys_fail":
+                saw_sys_fail = True
+                pending_tool_calls.append(to_tool_call(item))
+            else:
+                failed.append({"id": item["id"], "title": item["title"], "reason": res["reason"]})
+        if saw_sys_fail:
+            pending_tool_calls.extend(to_tool_call(item) for item in rest[idx:])
+            break
+
+    if not pending_tool_calls:
+        used = "mcp"
+    elif changed or unchanged or failed:
+        used = "mcp+tool_fallback"
+    else:
+        used = "tool_fallback"
+    return finish(used)
+
+
 # ---------- 体检 ----------
 
-def doctor(con, cfg):
+def doctor(con, cfg, rows=None, skipped=(0, 0)):
     _, st = build(con, cfg["ar_days"], cfg["keywords"], cfg["limit"],
-                  custom_categories=cfg["custom_categories"])
+                  rows=rows, custom_categories=cfg["custom_categories"])
     print(f"数据库：{DB_PATH}")
     print(f"配置文件：{CONFIG_PATH if os.path.exists(CONFIG_PATH) else '（未创建，使用默认值）'}")
     print(f"生效参数：ar_days={cfg['ar_days']} backup={cfg['backup']} "
@@ -665,6 +1268,8 @@ def doctor(con, cfg):
     print(f"扫描 {st['total']} 条：不变 {st['unchanged']}｜待命名 {st['pending']}｜"
           f"重算前缀 {st['refresh']}｜HOLD {st['HOLD']}｜异常 {st['error']}｜"
           f"cloud {st['skip_cloud']}｜已归档 {st['skip_archived']}｜已删除 {st['skip_deleted']}")
+    if skipped[0] or skipped[1]:
+        print(f"已跳过：当前运行会话 {skipped[0]} 条｜其他账号残留记录 {skipped[1]} 条")
     print(f"本批可提交校验：{st['selected']}｜限量外：{st['skipped_by_limit']}")
     if st["pending"]:
         print(f"待命名中证据不足：{st['evidence_insufficient']}/{st['pending']}")
@@ -693,14 +1298,35 @@ def doctor(con, cfg):
         print("[WARN] 短名文件不会被采用，请确认 WorkBuddy 的文件命名规则。")
 
 
+def write_new_json(path, data):
+    """以不可覆盖的排他方式写 UTF-8 JSON 文件。"""
+    with open(path, "x", encoding="utf-8") as out:
+        json.dump(data, out, ensure_ascii=False, indent=1)
+        out.write("\n")
+
+
+def precheck_new_output_path(path, conflict_path=None):
+    """在执行改名之前预校验 --exec-report 路径，避免改完名才因重名/不可写丢报告。"""
+    abs_target = os.path.abspath(path)
+    real_target = os.path.realpath(path)
+    if conflict_path is not None:
+        if abs_target == os.path.abspath(conflict_path) or real_target == os.path.realpath(conflict_path):
+            sys.exit("--exec-report 不能与 --output 指向同一文件，请指定不同的输出路径。")
+    if os.path.exists(abs_target):
+        sys.exit(f"--exec-report 目标文件已存在，请换一个未使用的文件名：{abs_target}")
+    parent = os.path.dirname(abs_target) or "."
+    if not os.path.isdir(parent):
+        sys.exit(f"--exec-report 父目录不存在：{parent}")
+    if not os.access(parent, os.W_OK):
+        sys.exit(f"--exec-report 父目录不可写：{parent}")
+
+
 def output_json(data, path):
     if path is None:
         print(json.dumps(data, ensure_ascii=False, indent=1))
         return
     try:
-        with open(path, "x", encoding="utf-8") as out:
-            json.dump(data, out, ensure_ascii=False, indent=1)
-            out.write("\n")
+        write_new_json(path, data)
     except OSError as e:
         sys.exit(f"无法创建 JSON 输出文件，请检查目录或换一个未使用的文件名：{e}")
     if isinstance(data, list):
@@ -711,7 +1337,7 @@ def output_json(data, path):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="conversation-tidy 候选生成与写入校验")
+    ap = argparse.ArgumentParser(description="conversation-tidy 候选生成、写入校验与可选批量执行")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--init-config", action="store_true")
     mode.add_argument("--reset-config", action="store_true")
@@ -720,6 +1346,14 @@ def main():
     mode.add_argument("--validate", metavar="DECISIONS_JSON")
     ap.add_argument("--batch", metavar="PREVIEW_JSON", help="--validate 必填")
     ap.add_argument("--output", metavar="JSON_FILE", help="将预览或校验结果写入新的 UTF-8 文件")
+    ap.add_argument("--execute", action="store_true",
+                    help="仅与 --validate 同用：校验并快照后立即批量调用官方工具改名，支持自动降级")
+    ap.add_argument("--exec-report", metavar="JSON_FILE",
+                    help="仅与 --execute 同用：将执行报告写入新的 UTF-8 文件（不覆盖已有文件）")
+    ap.add_argument("--transport", choices=("auto", "tool"), default=None,
+                    help="仅与 --execute 同用：auto=优先直连本地官方 MCP、失败自动降级（默认）；tool=直接输出 DeferExecuteTool 清单")
+    ap.add_argument("--mcp-workers", type=int, default=None,
+                    help="仅与 --execute 同用：直连并发线程数，1–8，默认 4")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--ar-days", type=int)
     backup_mode = ap.add_mutually_exclusive_group()
@@ -738,6 +1372,18 @@ def main():
         ap.error("--output 仅可用于 --json 或 --validate。")
     if args.batch and not args.validate:
         ap.error("--batch 仅可用于 --validate。")
+    if args.execute and not args.validate:
+        ap.error("--execute 仅可与 --validate 一起使用。")
+    if args.execute and args.output is None:
+        ap.error("--execute 必须同时提供 --output <校验清单JSON>，避免执行结果与校验输出混在同一 stdout。")
+    if args.exec_report is not None and not args.execute:
+        ap.error("--exec-report 仅可与 --execute 一起使用。")
+    if args.transport is not None and not args.execute:
+        ap.error("--transport 仅可与 --execute 一起使用。")
+    if args.mcp_workers is not None and not args.execute:
+        ap.error("--mcp-workers 仅可与 --execute 一起使用。")
+    if args.mcp_workers is not None and not (1 <= args.mcp_workers <= 8):
+        ap.error("--mcp-workers 必须是 1–8 的整数。")
     if args.validate and args.limit is not None:
         ap.error("--limit 只用于生成预览；校验以 --batch 中实际选中的会话为准。")
     if not args.validate and (args.backup or args.backup_dir is not None):
@@ -751,6 +1397,10 @@ def main():
         write_default_config(reset=args.reset_config)
         return
 
+    transport = args.transport or "auto"
+    mcp_workers = 4 if args.mcp_workers is None else args.mcp_workers
+    self_sid = (os.environ.get("CODEBUDDY_SESSION_ID") or "").strip() or None
+
     cfg = load_config()
     for key in ("limit", "ar_days", "backup"):
         value = getattr(args, key)
@@ -760,22 +1410,29 @@ def main():
         print("[FIRST_RUN] 首次运行：确认参数后写入 config.json 并置 first_run=false。", file=sys.stderr)
 
     if args.validate:
+        if args.execute and args.exec_report is not None:
+            precheck_new_output_path(args.exec_report, args.output)
         decisions = load_decisions(args.validate)
         batch = load_batch(args.batch)
         if not decisions:
             print("决策文件里 0 条决策，无需写入。", file=sys.stderr)
 
     with closing(connect(immutable=args.immutable_snapshot)) as con:
+        all_rows = fetch_rows(con)
+        excluded_ids, self_count, other_count = compute_exclusions(
+            all_rows, fetch_owner_map(con), read_current_account_uid(), self_sid
+        )
+        visible_rows = [r for r in all_rows if r[0] not in excluded_ids]
         if args.doctor:
-            doctor(con, cfg)
+            doctor(con, cfg, rows=visible_rows, skipped=(self_count, other_count))
             return
         if args.validate:
-            rows = fetch_rows(con)
             res = validate_decisions(con, decisions, batch, cfg["ar_days"], cfg["keywords"],
-                                     rows=rows, custom_categories=cfg["custom_categories"])
+                                     rows=visible_rows, custom_categories=cfg["custom_categories"],
+                                     self_sid=self_sid)
             if cfg["backup"]:
                 try:
-                    path = write_backup(res["writable"], rows, cfg["ar_days"],
+                    path = write_backup(res["writable"], visible_rows, cfg["ar_days"],
                                         cfg["backup_keep"], args.backup_dir)
                 except (OSError, ValueError) as e:
                     sys.exit(f"[ERROR] 原值快照写入失败，未输出可写清单：{e}")
@@ -784,9 +1441,38 @@ def main():
             output_json(res, args.output)
             if res["rejected"]:
                 print(f"[WARN] {len(res['rejected'])} 条被拒绝", file=sys.stderr)
+            if args.execute:
+                mcp_raw = os.environ.get("CODEBUDDY_MCP_CONFIG") if transport == "auto" else None
+                exec_report = execute_renames(
+                    res["writable"],
+                    transport=transport,
+                    workers=mcp_workers,
+                    mcp_config_raw=mcp_raw,
+                )
+                if args.exec_report is not None:
+                    try:
+                        write_new_json(args.exec_report, exec_report)
+                    except OSError as e:
+                        print(f"[WARN] 执行报告落盘失败（{e}），改为 stdout 输出，避免丢失执行结果。",
+                              file=sys.stderr)
+                        print(json.dumps(exec_report, ensure_ascii=False, indent=1))
+                else:
+                    print(json.dumps(exec_report, ensure_ascii=False, indent=1))
+                print(
+                    f"执行完成：直连改名 {len(exec_report['changed'])}｜"
+                    f"直连已相同 {len(exec_report['unchanged'])}｜"
+                    f"失败 {len(exec_report['failed'])}｜"
+                    f"待 DeferExecuteTool 补写 {len(exec_report['pending_tool_calls'])}｜"
+                    f"通道 {exec_report['transport_used']}｜"
+                    f"耗时 {exec_report['elapsed_ms']} ms",
+                    file=sys.stderr,
+                )
+            if self_count or other_count:
+                print(f"已跳过：当前运行会话 {self_count} 条｜其他账号残留记录 {other_count} 条",
+                      file=sys.stderr)
             return
         out, st = build(con, cfg["ar_days"], cfg["keywords"], cfg["limit"],
-                        custom_categories=cfg["custom_categories"])
+                        rows=visible_rows, custom_categories=cfg["custom_categories"])
 
     if args.json:
         output_json(out, args.output)
@@ -802,6 +1488,9 @@ def main():
     print(f"--- 扫描 {st['total']}；待命名 {st['pending']}；重算前缀 {st['refresh']}；"
           f"不变 {st['unchanged']}；HOLD {st['HOLD']}；异常 {st['error']}；cloud {st['skip_cloud']}；"
           f"选中 {st['selected']}；限量外 {st['skipped_by_limit']} ---", file=sys.stderr)
+    if self_count or other_count:
+        print(f"已跳过：当前运行会话 {self_count} 条｜其他账号残留记录 {other_count} 条",
+              file=sys.stderr)
 
 
 if __name__ == "__main__":

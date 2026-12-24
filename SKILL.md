@@ -1,7 +1,7 @@
 ---
 name: conversation-tidy
-version: 2.3.0
-description: 批量重命名 WorkBuddy 侧边栏会话标题，按「YYMMDD｜事项类别｜主要内容」格式统一，超期会话加「AR｜」前缀标记归档。适用于用户说「整理会话标题」「批量重命名会话」「会话改名」「会话归档标记」「tidy conversations」等需求。只读数据库取清单，写入必须走官方重命名接口，不直接改数据库。脚本只做机械层（日期/AR/格式/长度/证据状态/异常分流）并给出建议，类别与正文由 Agent 判定，写入前必须过 `--validate` 校验入口；带 config.json 集中配置、首次运行引导、健康检查（--doctor）、限量（--limit）与防漂移幂等（日期和 AR 相同的定稿标题直接跳过；前缀过期时保留类别和正文）。
+version: 2.4.0
+description: 批量重命名 WorkBuddy 侧边栏会话标题，按「YYMMDD｜事项类别｜主要内容」格式统一，超期会话加「AR｜」前缀标记归档。适用于用户说「整理会话标题」「批量重命名会话」「会话改名」「会话归档标记」「tidy conversations」等需求。只读数据库取清单，写入必须走官方重命名接口，不直接改数据库。脚本只做机械层（日期/AR/格式/长度/证据状态/异常分流）并给出建议，类别与正文由 Agent 判定，写入前必须过 `--validate` 校验入口；带 config.json 集中配置、首次运行引导、健康检查（--doctor）、限量（--limit）与防漂移幂等（日期和 AR 相同的定稿标题直接跳过；前缀过期时保留类别和正文）。校验后可用 --execute 批量调用官方工具写入并在不可用时自动回退工具调用。
 agent_created: true
 ---
 
@@ -11,7 +11,7 @@ agent_created: true
 >
 > **适用前提**：本机已安装 WorkBuddy 且至少运行过一次；WorkBuddy 内置 `workbuddy_app_set_conversation_title` 工具（用于改会话标题）。数据目录默认 `~/.workbuddy`，如自定义过位置，设置环境变量 `WORKBUDDY_HOME` 指向实际目录。
 >
-> **核心约束**：读数据库只读（`mode=ro`），写标题只走官方接口。**严禁**用 `UPDATE` 直接改 `workbuddy.db`——应用有内存缓存和 WAL，直接写可能被覆盖或导致同步冲突。
+> **核心约束**：读数据库只读（`mode=ro`），写标题只走官方接口。**严禁**用 `UPDATE` 直接改 `workbuddy.db`——应用有内存缓存和 WAL，直接写可能被覆盖或导致同步冲突。`--execute` 直连本地 MCP 调用的就是内置官方工具 `workbuddy_app_set_conversation_title` 本身（同样经 WorkBuddy 内存更新、侧边栏广播与后台同步），不是 SQL 直写数据库。
 >
 > **快照留痕**：启用 `backup` 时，校验器先保存通过项原始的 `title` 和 `custom_title`，再输出可写清单。快照位于 Skill 根目录的 `backups/`，供人工追溯。
 
@@ -25,7 +25,7 @@ agent_created: true
 
 ## 二、扫描与限量
 
-脚本读取 `sessions`，将原生归档或已删除记录只计数。未删除对应 `deleted_at` 为 NULL 或 -1。已知 cloud 会话跳过。其他会话按状态、传输方式及活跃时间进行检查，异常条目隔离为 `error`。先选有证据的 `pending`，再选 `refresh`，组内按活跃时间倒序。同日同毫秒按 ID 排序。诊断条目随预览返回，独立于限量额度。
+脚本读取 `sessions`，将原生归档或已删除记录只计数。未删除对应 `deleted_at` 为 NULL 或 -1。`transport=cloud` 会话跳过（避免改动手机 App / 小程序的远端云端任务标题）。当前正在运行的会话（`CODEBUDDY_SESSION_ID`）及其他账号残留记录（仅在当前 `account.uid` 可读且在库内命中 >0 时安全过滤，保留 `user_id` 为空的记录）自动跳过并报告计数。其他会话按状态、传输方式及活跃时间进行检查，异常条目隔离为 `error`。先选有证据的 `pending`，再选 `refresh`，组内按活跃时间倒序。同日同毫秒按 ID 排序。诊断条目随预览返回，独立于限量额度。
 
 ---
 
@@ -36,7 +36,7 @@ agent_created: true
 | 未超期 | `YYMMDD｜事项类别｜主要内容` |
 | 超期 | `AR｜YYMMDD｜事项类别｜主要内容` |
 
-用全角 `｜` 分隔，例如 `AR｜261023｜工作｜某项目市值管理报告`。新标题单行且总长不超过 200 字符。形似已命名但日期、类别或正文结构不合规的标题进入 `HOLD`。
+用全角 `｜` 分隔，例如 `AR｜261023｜工作｜某项目市值管理报告`。新标题单行且总长不超过 200 个 UTF-16 码元（对齐官方接口 JS 长度口径；普通中文 1 字 = 1 码元，emoji 计 2 码元），不含 `U+0085`/`U+2028`/`U+2029` 行分隔符。形似已命名但日期、类别或正文结构不合规的标题进入 `HOLD`。
 
 ### 事项类别词表
 
@@ -189,44 +189,48 @@ python scripts/prepare_titles.py --json --limit 10 --output "<临时目录>/prev
 
 ### 步骤 2：Agent 判定
 
-对每条证据为 `usable` 的 `pending`，查看首尾证据，按本文件与配置中已启用的类别定义拟正文与类别。证据不足或类别确实不明确时暂缓，并汇总给用户确认。机械型 `refresh` 直接使用预览中的 `new_title` 作为决策标题，类别取 `suggested_category`，即使该类别已停用。其他状态不提交决策。
+对每条证据为 `usable` 的 `pending`，查看首尾证据，按本文件与配置中已启用的类别定义拟正文与类别。证据不足或类别确实不明确时暂缓，并汇总给用户确认。
 
-### 步骤 3：校验与快照
+推荐精简决策写法（`id` 支持完整 UUID 或 ≥4 位唯一纯十六进制短前缀，日期与 `AR｜` 由脚本自动拼接）：
 
-每条决策包含 `id`、`category`、`title`，放入 `{"decisions":[...]}`。只提交这一批中需要改名的条目，可以提交子集。
+- `pending`：`{"id": "a1b2c3d4", "category": "工作", "body": "某项目定增立项"}`（不要自己拼完整日期前缀；旧写法带 `title` 仍兼容，但 `title` 与 `body` 不能同时填写）。
+- `refresh`：`{"id": "e5f67890"}`（免写类别与标题，脚本自动采用预览里的 `suggested_category` 与 `new_title`，即使该类别已停用）。
+
+其他状态不提交决策。
+
+### 步骤 3：校验、快照与批量执行
+
+将决策数组放入 `{"decisions":[...]}`（只提交本批需要改名的条目，可以提交子集），然后一次执行校验、快照与批量改名：
 
 ```bash
-python scripts/prepare_titles.py --validate "<临时目录>/decisions.json" --batch "<临时目录>/preview.json" --output "<临时目录>/verdict.json"
+python scripts/prepare_titles.py --validate "<临时目录>/decisions.json" --batch "<临时目录>/preview.json" --output "<临时目录>/verdict.json" --execute --exec-report "<临时目录>/exec.json"
 ```
 
 - 校验器重新只读扫描，核对批次成员、状态、原标题、日期和 AR。对 `pending` 还核对活跃毫秒、首尾证据和证据状态。过期项重新预览后再做决策；仍在变化的会话留到下一批。预览用了 `--ar-days` 时，校验须沿用同一有效阈值。
-- 重复提交的会话整组拒绝。新标题需正确拼接日期、类别与正文并符合长度限制。刷新标题需逐字等于机械结果。
-- 默认启用旧值快照。可在校验时用 `--backup` 或 `--no-backup` 覆盖配置，用 `--backup-dir` 改快照目录。自定义目录不自动清理历史快照。写快照失败时本批不输出可写清单。
-- 只使用本次成功校验的 `writable` 发起改名，跳过 `rejected`。空决策是正常空操作。校验后的清单应尽快消费；发生中断或继续聊天时重新预览并校验。校验与官方接口是两个步骤。
+- 重复提交的会话（含完整 UUID 与短前缀混用，或同一 ID 混填合法/非法 `body`）整组拒绝。新标题需正确拼接日期、类别与正文，符合 UTF-16 长度（≤200）且不含换行及 `U+0085`/`U+2028`/`U+2029`。刷新标题需逐字等于机械结果。
+- 默认启用旧值快照。可在校验时用 `--backup` 或 `--no-backup` 覆盖配置，用 `--backup-dir` 改快照目录。自定义目录不自动清理历史快照。写快照失败时本批不输出可写清单，也不会发起任何改名。
+- `verdict.json` 保留 `writable`（完整 `{id, title, status}`）与 `rejected`；`exec.json` 含 `transport_used`、`total`、`changed`、`unchanged`、`failed`、`pending_tool_calls`、`elapsed_ms`。**退出码为 0 也可能已发生降级**，必须查看 `transport_used` 与 `pending_tool_calls`。
+- 若不想直连本地 MCP、希望完全由 Agent 逐条调工具写入，可加 `--transport tool`（并发线程数可用 `--mcp-workers 1..8` 调整，默认 4）。
 
-### 步骤 4：并发批量写入（关键提速点）
+### 步骤 4：补写（仅在有 `pending_tool_calls` 时执行）
 
-**同一轮消息里并发发多个 `DeferExecuteTool`**，不要一条一条等返回。
-
-- 工具：`workbuddy_app_set_conversation_title`
-- 参数：`conversationId`（完整 UUID）+ `title`（**必须来自 `writable`**）
-- 每轮并发 10–15 条，避免单轮过多超时
-- `changed=false` 计入"无需变更"；工具报错则跳过记录，不中断整批
-- 接口限制：1–200 字符，换行会被转成空格
+- 若 `exec.json` 中 `pending_tool_calls` 非空：Agent 把列表中每个对象**原样**作为参数调用 `DeferExecuteTool`（`toolName="workbuddy_app_set_conversation_title"`，`params` 直接取该元素 `{"conversationId": "...", "title": "..."}`）。同一轮可并发 10–15 条（仅用于控制单条回复长度与可读性；官方工具内部超时上限极长）。
+- `changed=false` 计入"无需变更"。
+- `failed` 中的条目**不要**盲目重试（多为会话已删除或跨账号 `NOT_FOUND`），如实汇总给用户。
 
 ### 步骤 5：汇总
 
-报告六项计数：**新命名**（`pending` 已写）、**重算前缀**（`refresh`）、**不变**、**HOLD**、**异常**、**cloud 跳过**，以及校验被拒数与原因。改写列表按状态分组，便于用户核对"内容有没有被动过"。
+报告以下计数：**新命名（`pending` 已写）**、**重算前缀（`refresh`）**、**无需变更（接口返回 `changed=false`）**、**补写成功/失败**、**业务失败（含原因）**、**校验被拒**、**HOLD / 异常 / cloud 跳过 / 当前运行会话跳过 / 其他账号记录跳过**。改写列表按 `pending` 与 `refresh` 分组（可从 `verdict.json` 的 `writable` 按 `status` 分组与 `exec.json` 对账），便于用户核对"内容有没有被动过"。
 
 ### 性能说明
 
-| 环节 | 成本 |
-| :--- | :--- |
-| 脚本生成候选 | 与条数线性，本地毫秒级 |
-| Agent 判定 | 每条可命名的 `pending` 都要看首尾，实际轮数取决于证据长度 |
-| 写入 | 每轮 10–15 条并发，往返次数 ≈ 条数 / 12 |
+以下为 2026-12-24 本机单次实测参考值（非承诺指标）：
 
-**关于轮数的说明**：以上是估算，不是实测结论。真实轮数取决于单轮能稳定处理多少条，实施后应连续记录两周（待命名条数 / 轮数 / 实际纠正条数）再校准。
+| 环节 | 实测参考量级 |
+| :--- | :--- |
+| 本地只读扫描与校验 | 0.1 s 量级（实测 0.118 s） |
+| 直连本地官方 MCP（`--execute`） | 单次约 1.3–10 ms，批量并发约 0.1–1 s 量级 |
+| `DeferExecuteTool` 降级补写 | 每条除接口本身几毫秒外，存在约 250 ms 的 Agent 调度间隙 |
 
 ## 六、边界情况
 
@@ -244,6 +248,9 @@ python scripts/prepare_titles.py --validate "<临时目录>/decisions.json" --ba
 | 用户要求回退 | 无自动回滚；可读 `backups/` 快照（`backup: false` 时没有快照），按需逐条改回 |
 | 决策与预览对不上 | 校验层逐条拒绝并提示「重新预览」；不要手改预览文件去凑 |
 | AR 占比过高（>50%） | `--doctor` 会提示；可调 `--ar-days 60` 放宽阈值 |
+| 直连 MCP 不可用 / 信封无权限 / 协议变更 | 自动降级输出 `pending_tool_calls`，Agent 用 `DeferExecuteTool` 原样补写 |
+| `NOT_FOUND` 业务失败 | 多为其他账号残留或已删除会话，记入 `failed` 汇总，不重试 |
+| `transport='cloud'` 会话 | 自动跳过，避免向远端修改手机 App / 小程序的云任务标题 |
 
 ---
 
@@ -258,12 +265,14 @@ python scripts/prepare_titles.py --validate "<临时目录>/decisions.json" --ba
 | 自定义项目名 | 写入 `config.json` 的 `keywords` 字段，无需改代码 |
 | 配置文件 | 仓库只带 `config.example.json`；`config.json` 含个人偏好，已被 `.gitignore` 排除 |
 | 标题不可恢复 | 改名同时覆盖自动标题与自定义标题；有 `backups/` 快照可追溯，但无自动回滚 |
-| 已知不支持 | cloud / Genie app / cloud assistant 类型会话，脚本自动跳过 |
+| 已知不支持 | `transport='cloud'` 会话自动跳过（避免改动手机 App / 小程序远端云任务标题）；Genie / cloud agents 类型不支持 |
 | 依赖 | 仅 Python 3.9+ 标准库，无需 pip 安装 |
 
 ---
 
 ## 八、变更记录
+
+- 2026-12-24 v2.4.0：新增 `--execute` 批量写入（直连本地官方 MCP 快路径 + 任何协议/权限异常自动回退 `DeferExecuteTool`）；决策支持精简 `body`/≥4 位唯一短 ID 写法并兼容旧 `title` 格式；自动跳过当前运行会话并按三重安全前提过滤其他账号残留记录；标题长度与行分隔符（`U+0085/U+2028/U+2029`）对齐官方接口 UTF-16 口径；同步修正 `cloud` 跳过说明与并发说明。
 
 - 2026-12-07 v2.3.0：支持从配置新增和停用类别。停用的类别继续识别旧标题，重置配置时保留自定义类别。
 

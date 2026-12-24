@@ -5,9 +5,10 @@
 覆盖：动作合同、格式严格化、日期与 AR、证据三态、jsonl 归属、异常分流、
       批次绑定、重复提交、证据门槛、正文逐字、输入类型、无降级读取。
 """
-import json, os, re, shutil, sqlite3, subprocess, sys, tempfile, time, zipfile
+import json, os, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time, zipfile
 import warnings
 from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -27,8 +28,13 @@ def check(name, cond, detail=""):
     print(f"{'PASS' if cond else 'FAIL'}  {name}" + (f"  ← {detail}" if not cond and detail else ""))
 
 
-def run(root, *args, home=None, cwd=None):
-    env = dict(os.environ, WORKBUDDY_HOME=home or os.path.join(root, ".workbuddy"))
+def run(root, *args, home=None, cwd=None, extra_env=None):
+    env = dict(os.environ)
+    env.pop("CODEBUDDY_SESSION_ID", None)
+    env.pop("CODEBUDDY_MCP_CONFIG", None)
+    env["WORKBUDDY_HOME"] = home or os.path.join(root, ".workbuddy")
+    if extra_env:
+        env.update(extra_env)
     script = os.path.join(root, "skill", "scripts", "prepare_titles.py")
     return subprocess.run([sys.executable, script, *args], capture_output=True, encoding="utf-8", env=env, cwd=cwd)
 
@@ -257,6 +263,7 @@ def main():
         run_boundary_regressions(root)
         run_release_regressions(root)
         run_custom_category_regressions(root)
+        run_v240_regressions(root)
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -640,6 +647,567 @@ def run_custom_category_regressions(root):
     check("重名、内置冲突、非法分隔符和非布尔开关分别告警",
           result.returncode == 0 and result.stderr.count("无效或重名，已忽略") == 5
           and next(item for item in json.loads(result.stdout) if item["id"] == old)["status"] == "HOLD")
+
+
+def _start_fake_mcp(handler_fn):
+    """在 127.0.0.1 临时端口起真实 HTTP 服务，返回 (server, url, thread, req_log)。"""
+    req_log = []
+    log_lock = threading.Lock()
+
+    class FakeMCPHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                payload = raw
+            with log_lock:
+                req_log.append({
+                    "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "payload": payload,
+                })
+                idx = len(req_log) - 1
+            status, headers, body = handler_fn(idx, self.path, dict(self.headers), payload)
+            data = body.encode("utf-8") if isinstance(body, str) else json.dumps(body, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            if "Content-Type" not in headers:
+                self.send_header("Content-Type", "application/json")
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = HTTPServer(("127.0.0.1", 0), FakeMCPHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, f"http://127.0.0.1:{port}/mcp", t, req_log
+
+
+def _stop_fake_mcp(srv, thread):
+    srv.shutdown()
+    srv.server_close()
+    thread.join(timeout=2)
+
+
+def _ok_rpc(req_id, changed=True, extra_obj=None):
+    inner = extra_obj if extra_obj is not None else {"changed": changed}
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "content": [{"type": "text", "text": json.dumps(inner, ensure_ascii=False)}],
+            "isError": False,
+        },
+    }
+
+
+def _err_rpc(req_id, text):
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "content": [{"type": "text", "text": text}],
+            "isError": True,
+        },
+    }
+
+
+def _reconcile_ok(report, writable):
+    ids = [
+        *[x["id"] for x in report["changed"]],
+        *[x["id"] for x in report["unchanged"]],
+        *[x["id"] for x in report["failed"]],
+        *[x["conversationId"] for x in report["pending_tool_calls"]],
+    ]
+    return (
+        report["total"] == len(writable)
+        and len(ids) == len(writable)
+        and set(ids) == {w["id"] for w in writable}
+    )
+
+
+def run_v240_regressions(root):
+    now_ms = int(time.time() * 1000)
+    ymd_now = pt.ymd_of(now_ms)
+    ymd_old = pt.ymd_of(now_ms - 5 * 86400000)
+    ymd_ar = pt.ymd_of(now_ms - 40 * 86400000)
+
+    def mk_row(sid, title, ms=now_ms, custom=None, status="completed", transport="local", deleted=None):
+        return (sid, title, custom, status, transport, deleted, ms)
+
+    # 构造带 usable 证据的隔离 HOME（供纯函数 validate_decisions 复用）
+    v_home = Path(root) / "v240-pure"
+    v_proj = v_home / "projects" / "ws"
+    v_proj.mkdir(parents=True, exist_ok=True)
+    id_p1 = "a1b2c3d4-0001-4000-8000-000000000001"
+    id_p2 = "a1b2c3d4-0002-4000-8000-000000000002"
+    id_ar = "b2c3d4e5-0003-4000-8000-000000000003"
+    id_rf = "c3d4e5f6-0004-4000-8000-000000000004"
+    id_self = "d4e5f607-0005-4000-8000-000000000005"
+    for sid in (id_p1, id_p2, id_ar, id_self):
+        (v_proj / f"{sid}.jsonl").write_text(
+            json.dumps({"type": "message", "role": "user", "content": "合成项目需求"}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    old_proj = pt.PROJECTS
+    try:
+        pt.PROJECTS = str(v_proj.parent)
+        fake_rows = [
+            mk_row(id_p1, "原标题1"),
+            mk_row(id_p2, "原标题2"),
+            mk_row(id_ar, "超期原标题", ms=now_ms - 40 * 86400000),
+            mk_row(id_rf, f"{ymd_old}｜工作｜既有｜正文"),
+            mk_row(id_self, "当前运行会话"),
+        ]
+        items, _ = pt.build(None, 21, {}, rows=fake_rows)
+        batch = {x["id"]: x for x in items if x["status"] in pt.VALIDATABLE}
+
+        def val(decs, self_sid=None, custom_cats=()):
+            if self_sid is not None:
+                return pt.validate_decisions(None, decs, batch, 21, {}, rows=fake_rows,
+                                             custom_categories=custom_cats, self_sid=self_sid)
+            return pt.validate_decisions(None, decs, batch, 21, {}, rows=fake_rows,
+                                         custom_categories=custom_cats)
+
+        # N1 旧格式回归
+        r1 = val([{"id": id_p1, "category": "工作", "title": f"{ymd_now}｜工作｜旧格式测试"}])
+        check("N1 旧格式 {id, category, title} 回归通过",
+              r1["writable"] == [{"id": id_p1, "title": f"{ymd_now}｜工作｜旧格式测试", "status": "pending"}])
+
+        # N2 新 body 格式（普通 & AR）
+        r2 = val([
+            {"id": id_p1, "category": "工作", "body": "某项目定增立项"},
+            {"id": id_ar, "category": "研究", "body": "脚本整理"},
+        ])
+        check("N2 新 body 格式自动拼接日期与 AR 前缀",
+              r2["writable"] == [
+                  {"id": id_p1, "title": f"{ymd_now}｜工作｜某项目定增立项", "status": "pending"},
+                  {"id": id_ar, "title": f"AR｜{ymd_ar}｜研究｜脚本整理", "status": "pending"},
+              ], str(r2))
+
+        # N3 refresh 极简短前缀
+        r3 = val([{"id": "c3d4e5f6"}])
+        check("N3 refresh 极简短前缀自动沿用 suggested_category 与 new_title",
+              r3["writable"] == [{"id": id_rf, "title": f"{ymd_now}｜工作｜既有｜正文", "status": "refresh"}],
+              str(r3))
+
+        # N4 短前缀歧义 / 过短 / 0 命中 / 非 hex 串兼容旧口径
+        r4 = val([
+            {"id": "a1b2c3d4", "category": "工作", "body": "撞车"},
+            {"id": "b2c", "category": "工作", "body": "太短"},
+            {"id": "deadbeef", "category": "工作", "body": "不存在"},
+            {"id": "不存在-0000", "category": "工作", "title": f"{ymd_now}｜工作｜非hex"},
+        ])
+        r4_map = {x["id"]: x["reason"] for x in r4["rejected"]}
+        check("N4 短前缀歧义拒绝、过短拒绝、未命中拒绝、非 hex 串保旧口径",
+              r4["writable"] == []
+              and "不唯一" in r4_map.get("a1b2c3d4", "")
+              and "过短" in r4_map.get("b2c", "")
+              and "未命中" in r4_map.get("deadbeef", "")
+              and "不在预览批次内" in r4_map.get("不存在-0000", ""),
+              str(r4))
+
+        # N5 展开前全量解析后的重复整组拒绝（含合法 + 非法 body 混用）
+        r5a = val([
+            {"id": id_ar, "category": "研究", "body": "一条"},
+            {"id": "b2c3d4e5", "category": "研究", "body": "二条"},
+        ])
+        r5b = val([
+            {"id": id_ar, "category": "研究", "body": "合法正文"},
+            {"id": "b2c3d4e5", "category": "研究", "body": ""},
+        ])
+        check("N5 完整 UUID+短前缀重复、合法+非法 body 重复均整组拒绝",
+              r5a["writable"] == [] and len(r5a["rejected"]) == 1 and "重复" in r5a["rejected"][0]["reason"]
+              and r5b["writable"] == [] and len(r5b["rejected"]) == 1 and "重复" in r5b["rejected"][0]["reason"],
+              f"{r5a} | {r5b}")
+
+        # N6 body 非法输入、title/body 同填拒绝、含｜通过、旧 title 含 U+2028 拒绝
+        r6_bad = val([
+            {"id": id_p1, "category": "工作", "body": ""},
+            {"id": id_p2, "category": "工作", "body": " 前后空格"},
+            {"id": id_ar, "category": "工作", "body": "含\u2028分隔符"},
+        ])
+        r6_bad2 = val([
+            {"id": id_p1, "category": "工作", "body": "含\n换行"},
+            {"id": id_p2, "category": "工作", "title": f"{ymd_now}｜工作｜甲", "body": "乙"},
+            {"id": id_ar, "category": "工作", "title": f"{ymd_ar}｜工作｜旧\u2028分隔"},
+        ])
+        r6_bad3 = val([
+            {"id": id_p1, "category": "工作", "body": 123},
+            {"id": id_p2, "category": 123, "body": "正文"},
+        ])
+        r6_ok = val([{"id": id_p1, "category": "工作", "body": "甲｜乙"}])
+        check("N6 非法 body/分隔符/同填拒绝，正文含全角｜通过",
+              r6_bad["writable"] == [] and len(r6_bad["rejected"]) == 3
+              and r6_bad2["writable"] == [] and len(r6_bad2["rejected"]) == 3
+              and r6_bad3["writable"] == [] and len(r6_bad3["rejected"]) == 2
+              and r6_ok["writable"] == [{"id": id_p1, "title": f"{ymd_now}｜工作｜甲｜乙", "status": "pending"}],
+              f"{r6_bad} | {r6_bad2} | {r6_ok}")
+
+        # N7 UTF-16 长度边界（非 AR 前缀 10 码元，AR 前缀 13 码元）
+        r7_ok = val([
+            {"id": id_p1, "category": "工作", "body": "😀" * 95},          # 10 + 190 = 200
+            {"id": id_p2, "category": "工作", "body": "汉" * 190},          # 10 + 190 = 200
+            {"id": id_ar, "category": "工作", "body": "汉" * 187},          # 13 + 187 = 200
+        ])
+        r7_over = val([
+            {"id": id_p1, "category": "工作", "body": "😀" * 95 + "汉"},    # 201 UTF-16 码元
+            {"id": id_ar, "category": "工作", "body": "汉" * 188},          # 201
+        ])
+        check("N7 UTF-16 长度精确卡 200 边界（95 emoji 通过、95 emoji+1 汉字拒为 201 > 200）",
+              len(r7_ok["writable"]) == 3
+              and r7_over["writable"] == []
+              and all("201 > 200" in x["reason"] for x in r7_over["rejected"]),
+              f"{r7_ok} | {r7_over}")
+
+        # N9 validate_decisions 自会话兜底（含大小写与短前缀）
+        try:
+            r9 = val([
+                {"id": id_self.upper(), "category": "研究", "body": "自会话"},
+                {"id": id_p1, "category": "工作", "body": "正常项"},
+            ], self_sid=id_self)
+            r9_short = val([{"id": "d4e5f607", "category": "研究", "body": "自会话"}], self_sid=id_self)
+            check("N9 validate_decisions 自会话兜底拦截（大小写与短前缀）",
+                  len(r9["writable"]) == 1 and r9["writable"][0]["id"] == id_p1
+                  and len(r9["rejected"]) == 1 and "当前运行会话" in r9["rejected"][0]["reason"]
+                  and r9_short["writable"] == [] and "当前运行会话" in r9_short["rejected"][0]["reason"],
+                  f"{r9} | {r9_short}")
+        except TypeError as e:
+            check("N9 validate_decisions 自会话兜底拦截（大小写与短前缀）", False, str(e))
+    finally:
+        pt.PROJECTS = old_proj
+
+    # N8 & N10 compute_exclusions 自会话 + owner 过滤三重安全前提
+    if hasattr(pt, "compute_exclusions"):
+        ex_rows = [mk_row("SELF-1", "s"), mk_row("MINE-1", "m"), mk_row("OTHER-1", "o"), mk_row("EMPTY-1", "e"), mk_row("NONE-1", "n")]
+        omap = {"SELF-1": "uid-a", "MINE-1": "uid-a", "OTHER-1": "uid-b", "EMPTY-1": "", "NONE-1": None}
+        ex_all, sc, oc = pt.compute_exclusions(ex_rows, omap, "uid-a", self_sid="self-1")
+        ex_nouid, _, _ = pt.compute_exclusions(ex_rows, omap, None, self_sid=None)
+        ex_zero, _, _ = pt.compute_exclusions(ex_rows, omap, "uid-missing", self_sid=None)
+        ex_nomap, _, _ = pt.compute_exclusions(ex_rows, None, "uid-a", self_sid=None)
+        check("N8 compute_exclusions 自会话大小写不敏感排除", ex_all == {"SELF-1", "OTHER-1"} and sc == 1 and oc == 1,
+              str((ex_all, sc, oc)))
+        check("N10 owner 过滤三重安全前提（空/None 保留、缺 uid/0 命中/无映射均不过滤）",
+              ex_nouid == set() and ex_zero == set() and ex_nomap == set()
+              and "EMPTY-1" not in ex_all and "NONE-1" not in ex_all,
+              str((ex_nouid, ex_zero, ex_nomap, ex_all)))
+    else:
+        check("N8 compute_exclusions 自会话大小写不敏感排除", False, "缺少 compute_exclusions")
+        check("N10 owner 过滤三重安全前提（空/None 保留、缺 uid/0 命中/无映射均不过滤）", False, "缺少 compute_exclusions")
+
+    # N11–N19 直连 MCP 探测与状态机
+    if hasattr(pt, "find_local_mcp_server") and hasattr(pt, "execute_renames"):
+        tok_b = "Bearer SECRET_BEARER_abc123xyz999"
+        tok_c = "SECRET_CTX_987654321_very_long_envelope"
+        hdr_ok = {"Authorization": tok_b, "X-WorkBuddy-MCP-Context": tok_c}
+
+        # N11 候选发现与 connector-proxy 优先
+        cfg_alt = json.dumps({"mcpServers": {"my-proxy": {"url": "http://127.0.0.1:9001/mcp", "headers": hdr_ok}}})
+        cfg_pri = json.dumps({"mcpServers": {
+            "other": {"url": "http://127.0.0.1:9002/mcp", "headers": hdr_ok},
+            "connector-proxy": {"url": "http://127.0.0.1:9003/mcp", "headers": hdr_ok},
+        }})
+        check("N11 find_local_mcp_server 支持非默认 key 并优先 connector-proxy",
+              (pt.find_local_mcp_server(cfg_alt) or {}).get("port") == 9001
+              and (pt.find_local_mcp_server(cfg_pri) or {}).get("port") == 9003)
+
+        # N12 非回环 / 缺 header 拒绝且 0 请求
+        bad_cfgs = [
+            json.dumps({"mcpServers": {"x": {"url": "http://example.com/mcp", "headers": hdr_ok}}}),
+            json.dumps({"mcpServers": {"x": {"url": "http://10.0.0.5/mcp", "headers": hdr_ok}}}),
+            json.dumps({"mcpServers": {"x": {"url": "https://127.0.0.1.evil.com/mcp", "headers": hdr_ok}}}),
+            json.dumps({"mcpServers": {"x": {"url": "http://127.0.0.1:8080/mcp", "headers": {"Authorization": tok_b}}}}),
+        ]
+        sample_w = [{"id": "s1", "title": "261224｜工作｜A"}, {"id": "s2", "title": "261224｜工作｜B"}, {"id": "s3", "title": "261224｜工作｜C"}]
+        n12_ok = all(pt.find_local_mcp_server(c) is None for c in bad_cfgs)
+        n12_rep = pt.execute_renames(sample_w, transport="auto", workers=2, mcp_config_raw=bad_cfgs[0], retry_delay=0.0)
+        check("N12 非回环地址与缺 header 拒绝并整批回退工具调用",
+              n12_ok and n12_rep["transport_used"] == "tool_fallback" and _reconcile_ok(n12_rep, sample_w))
+
+        # N13 真实本地 HTTPServer 直连成功 + SSE（多行 data）+ 无 changed 键兜底
+        def h_n13(idx, path, headers, payload):
+            cid = payload["params"]["arguments"]["conversationId"]
+            if cid == "s1":
+                return 200, {}, _ok_rpc(payload["id"], changed=True)
+            if cid == "s2":
+                sse = "event: message\ndata: " + json.dumps(_ok_rpc(payload["id"], changed=False), ensure_ascii=False) + "\n\n"
+                return 200, {"Content-Type": "text/event-stream"}, sse
+            return 200, {}, _ok_rpc(payload["id"], extra_obj={"ok": True})
+
+        srv, url, th, log = _start_fake_mcp(h_n13)
+        try:
+            mcp_cfg = json.dumps({"mcpServers": {"connector-proxy": {"url": url, "headers": hdr_ok}}})
+            rep = pt.execute_renames(sample_w, transport="auto", workers=2, mcp_config_raw=mcp_cfg, retry_delay=0.0)
+            check("N13 直连成功（含 SSE 与无 changed 键兜底）及参数/鉴权透传",
+                  rep["transport_used"] == "mcp"
+                  and [x["id"] for x in rep["changed"]] == ["s1", "s3"]
+                  and [x["id"] for x in rep["unchanged"]] == ["s2"]
+                  and _reconcile_ok(rep, sample_w)
+                  and all(r["payload"]["method"] == "tools/call"
+                          and r["payload"]["params"]["name"] == "workbuddy_app_set_conversation_title"
+                          and r["headers"].get("authorization") == tok_b for r in log),
+                  str(rep))
+        finally:
+            _stop_fake_mcp(srv, th)
+
+        # N14 探针 401 / tool not found / HTTP 404 / 非 JSON 均整批降级且只打 1 次
+        n14_cases = [
+            lambda i, p, h, pl: (401, {}, {"error": "unauthorized"}),
+            lambda i, p, h, pl: (200, {}, _err_rpc(pl["id"], "tool not found")),
+            lambda i, p, h, pl: (404, {}, {"error": "not found"}),
+            lambda i, p, h, pl: (200, {"Content-Type": "text/html"}, "<html>bad</html>"),
+        ]
+        n14_ok = True
+        for fn in n14_cases:
+            srv, url, th, log = _start_fake_mcp(fn)
+            try:
+                mcp_cfg = json.dumps({"mcpServers": {"connector-proxy": {"url": url, "headers": hdr_ok}}})
+                rep = pt.execute_renames(sample_w, transport="auto", workers=2, mcp_config_raw=mcp_cfg, retry_delay=0.0)
+                if not (rep["transport_used"] == "tool_fallback" and len(log) == 1
+                        and len(rep["pending_tool_calls"]) == 3
+                        and all(set(x.keys()) == {"conversationId", "title"} for x in rep["pending_tool_calls"])
+                        and _reconcile_ok(rep, sample_w)):
+                    n14_ok = False
+            finally:
+                _stop_fake_mcp(srv, th)
+        check("N14 探针 401/白名单拒绝/HTTP 404/非 JSON 均整批降级且仅发 1 次请求", n14_ok)
+
+        # N15 中途 sys_fail 精确降级 mcp+tool_fallback（不重复补写已成功项）
+        w4 = [{"id": f"s{i}", "title": f"261224｜工作｜T{i}"} for i in range(1, 5)]
+        def h_n15(idx, path, headers, payload):
+            cid = payload["params"]["arguments"]["conversationId"]
+            if cid in ("s1", "s2"):
+                return 200, {}, _ok_rpc(payload["id"], changed=True)
+            return 401, {}, {"error": "expired"}
+
+        srv, url, th, log = _start_fake_mcp(h_n15)
+        try:
+            mcp_cfg = json.dumps({"mcpServers": {"connector-proxy": {"url": url, "headers": hdr_ok}}})
+            rep = pt.execute_renames(w4, transport="auto", workers=1, mcp_config_raw=mcp_cfg,
+                                     wave_size=1, retry_delay=0.0)
+            check("N15 中途系统故障精确降级为 mcp+tool_fallback 且不重复补写",
+                  rep["transport_used"] == "mcp+tool_fallback"
+                  and [x["id"] for x in rep["changed"]] == ["s1", "s2"]
+                  and [x["conversationId"] for x in rep["pending_tool_calls"]] == ["s3", "s4"]
+                  and _reconcile_ok(rep, w4),
+                  str(rep))
+        finally:
+            _stop_fake_mcp(srv, th)
+
+        # N16 单条 NOT_FOUND 不降级
+        def h_n16(idx, path, headers, payload):
+            cid = payload["params"]["arguments"]["conversationId"]
+            if cid == "s1":
+                return 200, {}, _err_rpc(payload["id"], "NOT_FOUND")
+            return 200, {}, _ok_rpc(payload["id"], changed=True)
+
+        srv, url, th, log = _start_fake_mcp(h_n16)
+        try:
+            mcp_cfg = json.dumps({"mcpServers": {"connector-proxy": {"url": url, "headers": hdr_ok}}})
+            rep = pt.execute_renames(sample_w, transport="auto", workers=2, mcp_config_raw=mcp_cfg, retry_delay=0.0)
+            check("N16 单条 NOT_FOUND 计入 failed 且不触发降级",
+                  rep["transport_used"] == "mcp" and len(rep["failed"]) == 1
+                  and rep["failed"][0]["id"] == "s1" and rep["pending_tool_calls"] == []
+                  and _reconcile_ok(rep, sample_w),
+                  str(rep))
+        finally:
+            _stop_fake_mcp(srv, th)
+
+        # N17 503 重试 1 次成功 / 持续 503 升 sys_fail / CONFLICT 仍败转 failed 不降级
+        attempts = {}
+        def h_n17(idx, path, headers, payload):
+            cid = payload["params"]["arguments"]["conversationId"]
+            attempts[cid] = attempts.get(cid, 0) + 1
+            if cid == "s1" and attempts[cid] == 1:
+                return 503, {}, "busy"
+            if cid == "s2":
+                return 200, {}, _err_rpc(payload["id"], "CONFLICT: concurrent update")
+            return 200, {}, _ok_rpc(payload["id"], changed=True)
+
+        srv, url, th, log = _start_fake_mcp(h_n17)
+        try:
+            mcp_cfg = json.dumps({"mcpServers": {"connector-proxy": {"url": url, "headers": hdr_ok}}})
+            rep = pt.execute_renames(sample_w, transport="auto", workers=1, mcp_config_raw=mcp_cfg, retry_delay=0.0)
+            check("N17 503 重试成功且 CONFLICT 重试仍败转 failed 不降级",
+                  rep["transport_used"] == "mcp"
+                  and {x["id"] for x in rep["changed"]} == {"s1", "s3"}
+                  and [x["id"] for x in rep["failed"]] == ["s2"]
+                  and attempts["s1"] == 2 and attempts["s2"] == 2,
+                  str((rep, attempts)))
+        finally:
+            _stop_fake_mcp(srv, th)
+
+        srv, url, th, log = _start_fake_mcp(lambda i, p, h, pl: (503, {}, "down"))
+        try:
+            mcp_cfg = json.dumps({"mcpServers": {"connector-proxy": {"url": url, "headers": hdr_ok}}})
+            rep = pt.execute_renames(sample_w, transport="auto", workers=1, mcp_config_raw=mcp_cfg, retry_delay=0.0)
+            check("N17b 持续 503 耗尽重试后升级为整批 tool_fallback",
+                  rep["transport_used"] == "tool_fallback" and len(rep["pending_tool_calls"]) == 3 and len(log) == 2,
+                  str((rep, len(log))))
+        finally:
+            _stop_fake_mcp(srv, th)
+
+        # N18 凭证零泄露（含完整 token 与截断前缀）
+        def h_n18(idx, path, headers, payload):
+            if payload["params"]["arguments"]["conversationId"] == "s1":
+                return 200, {}, _err_rpc(payload["id"], f"echo {tok_b} and {tok_c[:16]}")
+            return 401, {}, f"leaked {tok_b} {tok_c}"
+
+        srv, url, th, log = _start_fake_mcp(h_n18)
+        try:
+            mcp_cfg = json.dumps({"mcpServers": {"connector-proxy": {"url": url, "headers": hdr_ok}}})
+            rep = pt.execute_renames(sample_w[:2], transport="auto", workers=1, mcp_config_raw=mcp_cfg, retry_delay=0.0)
+            dumped = json.dumps(rep, ensure_ascii=False)
+            check("N18 错误响应回显 token 与前缀均被脱敏零泄露",
+                  "SECRET_BEARER_abc123xyz999" not in dumped
+                  and tok_c[:16] not in dumped
+                  and "***" in dumped,
+                  dumped)
+        finally:
+            _stop_fake_mcp(srv, th)
+
+        # N19 无配置 / 坏 JSON / 空 writable
+        empty_ok = pt.execute_renames([], transport="auto", mcp_config_raw=None)["total"] == 0
+        bad_ok = all(
+            pt.execute_renames(sample_w, transport="auto", mcp_config_raw=raw)["transport_used"] == "tool_fallback"
+            for raw in (None, "", "not json", "{}")
+        )
+        check("N19 空配置/坏 JSON/空对象安全降级且空 writable 直接返回 0", empty_ok and bad_ok)
+
+        # N23 探针阶段 initialize 握手兜底 + session_id 透传到并发波次
+        init_seen = {"done": False}
+        def h_n23(idx, path, headers, payload):
+            method = payload.get("method")
+            if method == "initialize":
+                init_seen["done"] = True
+                return 200, {"mcp-session-id": "sess-xyz-1"}, {
+                    "jsonrpc": "2.0", "id": payload["id"], "result": {"protocolVersion": "2025-03-26"}
+                }
+            if method == "notifications/initialized":
+                return 200, {}, {}
+            if headers.get("mcp-session-id") != "sess-xyz-1" and headers.get("Mcp-Session-Id") != "sess-xyz-1":
+                return 200, {}, _err_rpc(payload["id"], "Server not initialized; send initialize first")
+            return 200, {}, _ok_rpc(payload["id"], changed=True)
+
+        srv, url, th, log = _start_fake_mcp(h_n23)
+        try:
+            mcp_cfg = json.dumps({"mcpServers": {"connector-proxy": {"url": url, "headers": hdr_ok}}})
+            rep = pt.execute_renames(sample_w, transport="auto", workers=2, mcp_config_raw=mcp_cfg, retry_delay=0.0)
+            check("N23 探针 initialize 握手兜底并透传 mcp-session-id 给并发请求",
+                  init_seen["done"] and rep["transport_used"] == "mcp"
+                  and len(rep["changed"]) == 3 and _reconcile_ok(rep, sample_w),
+                  str(rep))
+        finally:
+            _stop_fake_mcp(srv, th)
+    else:
+        for lbl in (
+            "N11 find_local_mcp_server 支持非默认 key 并优先 connector-proxy",
+            "N12 非回环地址与缺 header 拒绝并整批回退工具调用",
+            "N13 直连成功（含 SSE 与无 changed 键兜底）及参数/鉴权透传",
+            "N14 探针 401/白名单拒绝/HTTP 404/非 JSON 均整批降级且仅发 1 次请求",
+            "N15 中途系统故障精确降级为 mcp+tool_fallback 且不重复补写",
+            "N16 单条 NOT_FOUND 计入 failed 且不触发降级",
+            "N17 503 重试成功且 CONFLICT 重试仍败转 failed 不降级",
+            "N17b 持续 503 耗尽重试后升级为整批 tool_fallback",
+            "N18 错误响应回显 token 与前缀均被脱敏零泄露",
+            "N19 空配置/坏 JSON/空对象安全降级且空 writable 直接返回 0",
+            "N23 探针 initialize 握手兜底并透传 mcp-session-id 给并发请求",
+        ):
+            check(lbl, False, "缺少直连 MCP 执行器函数")
+
+    # N20 CLI 参数互斥退出码 2 与 --exec-report 前置校验
+    dummy_d = write_json(os.path.join(root, "n20-d.json"), {"decisions": []})
+    dummy_b = write_json(os.path.join(root, "n20-b.json"), [])
+    bad_cli = [
+        ("--execute",),
+        ("--validate", dummy_d, "--batch", dummy_b, "--execute"),
+        ("--exec-report", os.path.join(root, "n20-r.json")),
+        ("--transport", "tool"),
+        ("--mcp-workers", "4"),
+        ("--validate", dummy_d, "--batch", dummy_b, "--output", os.path.join(root, "n20-v1.json"), "--execute", "--mcp-workers", "0"),
+        ("--validate", dummy_d, "--batch", dummy_b, "--output", os.path.join(root, "n20-v2.json"), "--execute", "--mcp-workers", "9"),
+    ]
+    n20_ok = all(run(root, *args).returncode == 2 for args in bad_cli)
+    same_path = os.path.join(root, "n20-same.json")
+    existing_path = write_json(os.path.join(root, "n20-exist.json"), {"old": 1})
+    p_same = run(root, "--validate", dummy_d, "--batch", dummy_b, "--output", same_path,
+                 "--execute", "--exec-report", same_path, "--no-backup")
+    p_exist = run(root, "--validate", dummy_d, "--batch", dummy_b, "--output", os.path.join(root, "n20-okv.json"),
+                  "--execute", "--exec-report", existing_path, "--no-backup")
+    check("N20 CLI 参数互斥退出码 2 且 --exec-report 重名/已存在在执行前拦截",
+          n20_ok and p_same.returncode != 0 and p_exist.returncode != 0
+          and not os.path.exists(os.path.join(root, "n20-okv.json")),
+          f"n20_ok={n20_ok} same={p_same.returncode} exist={p_exist.returncode}")
+
+    # N21 伪造库端到端：--doctor stdout 跳过计数 + --json 排除自会话 + body 决策 --execute --transport tool
+    e2e_home = Path(root) / "v240-e2e"
+    e2e_proj = e2e_home / "projects" / "ws"
+    e2e_auth = e2e_home / "auth"
+    e2e_proj.mkdir(parents=True, exist_ok=True)
+    e2e_auth.mkdir(parents=True, exist_ok=True)
+    (e2e_auth / "workbuddy-desktop.info").write_text(
+        json.dumps({"account": {"uid": "uid-me"}}), encoding="utf-8"
+    )
+    e2e_db = sqlite3.connect(e2e_home / "workbuddy.db")
+    e2e_db.execute("""CREATE TABLE sessions(
+        id TEXT PRIMARY KEY, title TEXT, custom_title TEXT, status TEXT,
+        created_at INTEGER, updated_at INTEGER, deleted_at INTEGER,
+        last_activity_at INTEGER, transport TEXT, user_id TEXT)""")
+    s_me = "11112222-0000-4000-8000-000000000001"
+    s_self = "22223333-0000-4000-8000-000000000002"
+    s_other = "33334444-0000-4000-8000-000000000003"
+    e2e_db.executemany("INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?)", [
+        (s_me, "待整理", None, "completed", now_ms, now_ms, None, now_ms, "local", "uid-me"),
+        (s_self, "运行中", None, "active", now_ms, now_ms, None, now_ms, "local", "uid-me"),
+        (s_other, "他人的", None, "active", now_ms, now_ms, None, now_ms, "local", "uid-other"),
+    ])
+    e2e_db.commit()
+    e2e_db.close()
+    (e2e_proj / f"{s_me}.jsonl").write_text(
+        json.dumps({"type": "message", "role": "user", "content": "端到端材料"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    env_e2e = {"CODEBUDDY_SESSION_ID": s_self}
+    p_doc = run(root, "--doctor", home=str(e2e_home), extra_env=env_e2e)
+    p_prev = run(root, "--json", "--limit", "0", "--output", os.path.join(root, "e2e-prev.json"),
+                 home=str(e2e_home), extra_env=env_e2e)
+    prev_items = json.loads(Path(root, "e2e-prev.json").read_text(encoding="utf-8")) if p_prev.returncode == 0 else []
+    dec_path = write_json(os.path.join(root, "e2e-dec.json"), {
+        "decisions": [{"id": "11112222", "category": "工作", "body": "端到端哨兵标题"}]
+    })
+    verdict_path = os.path.join(root, "e2e-verdict.json")
+    exec_path = os.path.join(root, "e2e-exec.json")
+    p_exec = run(root, "--validate", dec_path, "--batch", os.path.join(root, "e2e-prev.json"),
+                 "--output", verdict_path, "--execute", "--transport", "tool",
+                 "--exec-report", exec_path, "--no-backup",
+                 home=str(e2e_home), extra_env=env_e2e)
+    v_obj = json.loads(Path(verdict_path).read_text(encoding="utf-8")) if os.path.exists(verdict_path) else {}
+    e_obj = json.loads(Path(exec_path).read_text(encoding="utf-8")) if os.path.exists(exec_path) else {}
+    check("N21 端到端跳过自会话/他账号、--doctor 输出在 stdout、--execute --transport tool 产出完整报告且 stderr 不泄露标题",
+          p_doc.returncode == 0 and "已跳过：当前运行会话 1 条｜其他账号残留记录 1 条" in p_doc.stdout
+          and [x["id"] for x in prev_items] == [s_me]
+          and p_exec.returncode == 0 and p_exec.stdout == ""
+          and v_obj.get("writable_count") == 1
+          and e_obj.get("transport_used") == "tool_fallback"
+          and e_obj.get("pending_tool_calls") == [{"conversationId": s_me, "title": f"{ymd_now}｜工作｜端到端哨兵标题"}]
+          and "端到端哨兵标题" not in p_exec.stderr,
+          f"doc={p_doc.stdout!r} exec_rc={p_exec.returncode} stderr={p_exec.stderr!r}")
+
+    # N22 pack.py 6 文件白名单不变 & .gitignore 忽略 exec*.json
+    import pack as pk  # noqa: E402
+    expected_rf = (".gitignore", "LICENSE", "README.md", "SKILL.md", "config.example.json", "scripts/prepare_titles.py")
+    gi_res = subprocess.run(["git", "check-ignore", "--no-index", "exec.json", "exec-1.json"],
+                            cwd=SKILL, capture_output=True, encoding="utf-8")
+    check("N22 pack.py 保持 6 文件白名单且 .gitignore 忽略 exec*.json",
+          pk.RUNTIME_FILES == expected_rf and set(gi_res.stdout.splitlines()) == {"exec.json", "exec-1.json"},
+          f"rf={pk.RUNTIME_FILES} gi={gi_res.stdout!r}")
 
 
 if __name__ == "__main__":

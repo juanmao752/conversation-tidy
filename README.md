@@ -4,7 +4,7 @@
 
 **批量重命名与自动归档 [WorkBuddy](https://www.workbuddy.cn/docs/workbuddy/Overview) 侧边栏会话的开源 Agent Skill**
 
-[![Version](https://img.shields.io/badge/version-v2.3.0-2563EB?style=flat-square)](SKILL.md)
+[![Version](https://img.shields.io/badge/version-v2.4.0-2563EB?style=flat-square)](SKILL.md)
 [![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-10B981?style=flat-square)](#)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Stdlib%20Only)-059669?style=flat-square)](#)
@@ -52,7 +52,7 @@ WorkBuddy 会自动给每个会话生成标题，取的是你第一句话的截�
 - **全行业自由定制**：除内置类别外，支持在 `config.json` 中自由新增、随时停用自定义类别（如 `写作`、`设计`、`育儿`、`副业`），停用后旧标题依然正常刷新日期
 - **首尾结合取证**：判断类别时同时读取首条用户消息 + 末 3 条消息，避免「只看开头一句」误判
 - **内容冻结防漂移**：活跃日和 AR 状态一致时跳过；有新对话时只更新日期和 `AR｜` 前缀，原类别和正文一字不动
-- **只读查库 + 官方接口写入**：从 `workbuddy.db` 以只读模式读取清单，经 `--validate` 批量校验后只通过 WorkBuddy 内置 `workbuddy_app_set_conversation_title` 写入，不直接改库
+- **只读查库 + 官方接口写入**：从 `workbuddy.db` 以只读模式读取清单，经 `--validate` 批量校验后通过 WorkBuddy 内置 `workbuddy_app_set_conversation_title` 写入（`--execute` 支持优先直连本机官方 MCP 批量加速，不可用时自动回退标准工具调用），不直接改库
 - **改前留快照**：写入前自动导出原始自动标题与手改标题到 `backups/`，出问题有据可查
 - **零依赖跨平台**：仅使用 Python 3.9+ 标准库，已通过 Windows / macOS 双端自动化测试
 
@@ -155,7 +155,8 @@ WorkBuddy 会自动给每个会话生成标题，取的是你第一句话的截�
 | 标题写入 | 只走 WorkBuddy 官方接口 `workbuddy_app_set_conversation_title`，不 `UPDATE` 数据库 |
 | 快照 | 写入前导出原始 `title` 与 `custom_title` 到 `backups/`，写快照失败则停止输出可写清单 |
 | 不可逆 | 改名会覆盖自动标题和自定义标题，**没有自动回滚**（可对照快照逐条恢复） |
-| 不支持的会话 | cloud / Genie app / cloud assistant 类型自动跳过；已归档、已删除会话仅计数不改写 |
+| 不支持的会话 | `transport='cloud'` 会话自动跳过（避免改动手机 App / 小程序的远端云任务标题）；已归档、已删除、当前运行会话及其他账号残留记录跳过并计数 |
+| 隐私与权限 | 直连模式仅连接本机 `127.0.0.1` / `localhost` 官方 MCP 端点（不走系统代理），不打印、不落盘任何鉴权凭证，也不绕过官方工具权限；环境不支持时自动回退标准工具调用 |
 
 **为什么要走官方接口**：WorkBuddy 有内存缓存和 WAL，直接改库可能被应用覆盖或导致多端同步冲突。
 
@@ -221,13 +222,13 @@ python scripts/prepare_titles.py --json --limit 10 --output "<临时目录>/prev
 
 `--output` 直接创建 UTF-8 文件，适用于 PowerShell。PowerShell 中如需指定非默认数据目录，可设 `$env:WORKBUDDY_HOME = Join-Path $HOME '.workbuddy'`，或将表达式换成实际目录。将示例中的 `<临时目录>` 替换成本次任务的实际临时目录，Windows 可用 `$env:TEMP` 下的独立目录。
 
-Agent 在同一临时目录生成决策文件后，使用同一份预览进行写入前校验：
+Agent 在同一临时目录生成精简决策文件（`pending` 可只写 `{"id": "前8位唯一前缀", "category": "工作", "body": "正文"}`，`refresh` 可只写 `{"id": "前8位唯一前缀"}`，旧写法带完整 `title` 仍兼容）后，一次完成校验、快照与批量执行：
 
 ```bash
-python scripts/prepare_titles.py --validate "<临时目录>/decisions.json" --batch "<临时目录>/preview.json" --output "<临时目录>/verdict.json"
+python scripts/prepare_titles.py --validate "<临时目录>/decisions.json" --batch "<临时目录>/preview.json" --output "<临时目录>/verdict.json" --execute --exec-report "<临时目录>/exec.json"
 ```
 
-终端命令只提供只读预览与可写清单，实际改名由 WorkBuddy 内的 Agent 调用官方接口完成。预览中仅选部分会话时，决策只填写所选 ID；用 `--limit 0` 生成全量预览。待命名会话的标题、活动时间或首尾证据发生变化后，需要重新预览并校验。
+在 WorkBuddy 会话内运行时，`--execute` 会优先通过本机官方 MCP 批量调用改名接口；如果环境不支持、无凭证、或检测到权限/协议异常，会自动把未完成的项写入 `exec.json` 的 `pending_tool_calls`，由 Agent 逐批调用 `DeferExecuteTool` 原样补写（也可显式传 `--transport tool` 强制走工具调用模式）。预览中仅选部分会话时，决策只填写所选 ID；用 `--limit 0` 生成全量预览。待命名会话的标题、活动时间或首尾证据发生变化后，需要重新预览并校验。
 
 ---
 
